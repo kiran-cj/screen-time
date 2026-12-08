@@ -2,8 +2,57 @@
 
 A lightweight screen time tracker for Windows, in the spirit of Screen Time on iPhone and Mac.
 
-It counts only foreground use, is driven by Windows events rather than polling, and aims for a
-very small memory and battery footprint. A Python MVP comes first, then a C/C++ port so the two
-can be benchmarked against each other.
+The tracker sits in the system tray, records which app is in the foreground and for how long,
+and answers the simple question "how much did I actually use this laptop today, and on what?"
 
-Licensed under the [MIT License](LICENSE).
+## Design goals
+
+- **Only foreground use counts.** Visible apps count; downloads, updates and other background
+  work never do. Audio playing in the background is kept as its own bucket, outside the total.
+- **Very low memory and battery cost.** The tracker is driven by Windows events, not by polling
+  every second. Its only routine timer is a 30-second idle check, and it writes to disk in batches.
+- **Private by design.** It records process names only: no window titles, no URLs, no screenshots.
+- **One spec, two implementations.** A Python MVP first, then a C/C++ port. Both follow
+  [`docs/definitions.md`](docs/definitions.md) and write the same SQLite schema, so their numbers
+  and resource use can be compared directly.
+
+## How it decides what counts
+
+| Situation | Counts as screen time? |
+|---|---|
+| Typing or clicking in the foreground app | Yes |
+| Watching a video with no input (Windows media session playing) | Yes, for up to 3 h |
+| No input for 3 minutes and nothing playing | No (idle, backdated to the last input) |
+| Session locked or laptop asleep | No |
+| Music playing from an app in the background | No, reported separately as background audio |
+
+The full rules, including midnight splits, crash recovery and the state log, are in
+[`docs/definitions.md`](docs/definitions.md).
+
+## Repository layout
+
+```
+docs/definitions.md       the spec both implementations follow
+schema/schema.sql         shared SQLite schema
+schema/seed_categories.sql  default app categories
+python/                   Python MVP (package `screentime`)
+cpp/                      C/C++ port (later)
+bench/                    how resource use is measured, and the results
+```
+
+## Roadmap
+
+- [x] Spec and shared schema
+- [ ] Tracker state machine and SQLite storage, tested with simulated events
+- [ ] Windows event layer, tray icon and daily report
+- [ ] Baseline benchmark (memory, CPU time, wake-ups)
+- [ ] Watching rule and background audio
+- [ ] C/C++ port and comparison
+
+## Status
+
+Early development. Windows 10/11 only.
+
+## License
+
+[MIT](LICENSE)
