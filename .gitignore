@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Tracker data
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# C/C++
+cpp/build/
+*.obj
+*.exe
+*.pdb
+
+# Editors and OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
