@@ -1,4 +1,5 @@
--- Default categories, applied once on first run (INSERT OR IGNORE keeps user edits).
+-- Default categories. Applied on first run and again whenever storage's SEED_VERSION is
+-- bumped after adding apps here (INSERT OR IGNORE keeps user edits).
 -- Categories are joined to spans at report time, so editing a row here or in the
 -- database re-categorises all past history.
 
@@ -30,6 +31,8 @@ INSERT OR IGNORE INTO categories (exe, display_name, category) VALUES
     ('acrobat.exe',             'Adobe Acrobat',        'Productivity'),
     ('notion.exe',              'Notion',               'Productivity'),
     ('obsidian.exe',            'Obsidian',             'Productivity'),
+    ('claude.exe',              'Claude',               'Productivity'),
+    ('chatgpt.exe',             'ChatGPT',              'Productivity'),
     -- Social and communication
     ('teams.exe',               'Microsoft Teams',      'Social'),
     ('ms-teams.exe',            'Microsoft Teams',      'Social'),

@@ -1,2 +1,162 @@
-"""Tray icon with Pause, Open report and Quit.
+"""Tray icon with Open today's report, Pause/Resume and Quit.
+
+Built on ``Shell_NotifyIconW`` through ``ctypes`` and the host's hidden window, so it adds no
+dependency and no extra thread. The report opens in its own console process, keeping the
+always-on tracker small (spec: the report runs separately).
 """
+
+from __future__ import annotations
+
+import ctypes
+import os
+import subprocess
+import sys
+from ctypes import wintypes
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from .app import now_ms
+from .platform_win import WM_APP, user32
+
+if TYPE_CHECKING:
+    from .platform_win import WindowsHost
+
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
+WM_NULL = 0x0000
+WM_LBUTTONDBLCLK = 0x0203
+WM_RBUTTONUP = 0x0205
+WM_CONTEXTMENU = 0x007B
+
+NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
+NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x1, 0x2, 0x4
+MF_STRING, MF_SEPARATOR = 0x0, 0x800
+TPM_RIGHTBUTTON, TPM_RETURNCMD, TPM_NONOTIFY = 0x2, 0x100, 0x80
+IDI_APPLICATION = 32512
+CREATE_NEW_CONSOLE = 0x10
+
+TRAY_MESSAGE = WM_APP + 1
+CMD_REPORT, CMD_PAUSE, CMD_QUIT = 1, 2, 3
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+
+class NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT),
+        ("uCallbackMessage", wintypes.UINT),
+        ("hIcon", wintypes.HICON),
+        ("szTip", wintypes.WCHAR * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", wintypes.WCHAR * 256),
+        ("uVersion", wintypes.UINT),
+        ("szInfoTitle", wintypes.WCHAR * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+        ("guidItem", GUID),
+        ("hBalloonIcon", wintypes.HICON),
+    ]
+
+
+shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+user32.LoadIconW.restype = wintypes.HICON
+user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+user32.RegisterWindowMessageW.restype = wintypes.UINT
+user32.CreatePopupMenu.argtypes = []
+user32.CreatePopupMenu.restype = wintypes.HMENU
+user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+user32.AppendMenuW.restype = wintypes.BOOL
+user32.TrackPopupMenu.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+                                  ctypes.c_int, wintypes.HWND, wintypes.LPVOID]
+user32.TrackPopupMenu.restype = ctypes.c_int
+user32.DestroyMenu.argtypes = [wintypes.HMENU]
+user32.DestroyMenu.restype = wintypes.BOOL
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+user32.GetCursorPos.restype = wintypes.BOOL
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetForegroundWindow.restype = wintypes.BOOL
+
+
+class TrayIcon:
+    def __init__(self, host: WindowsHost) -> None:
+        self.host = host
+        self._data = NOTIFYICONDATAW()
+        self._data.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        self._data.hWnd = host.hwnd
+        self._data.uID = 1
+        self._data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        self._data.uCallbackMessage = TRAY_MESSAGE
+        self._data.hIcon = user32.LoadIconW(None, IDI_APPLICATION)
+        self._data.szTip = "Screen Time"
+        host.register_message(TRAY_MESSAGE, self._on_tray_message)
+        # Explorer broadcasts this after it restarts; the icon has to be added again.
+        host.register_message(user32.RegisterWindowMessageW("TaskbarCreated"), self._on_taskbar_created)
+
+    def show(self) -> None:
+        shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._data))
+
+    def hide(self) -> None:
+        shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._data))
+
+    def _set_tip(self, text: str) -> None:
+        self._data.szTip = text
+        shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self._data))
+
+    def _on_taskbar_created(self, wparam, lparam) -> int:
+        self.show()
+        return 0
+
+    def _on_tray_message(self, wparam, lparam) -> int:
+        event = lparam & 0xFFFF
+        if event == WM_LBUTTONDBLCLK:
+            self.open_report()
+        elif event in (WM_RBUTTONUP, WM_CONTEXTMENU):
+            self._show_menu()
+        return 0
+
+    def _show_menu(self) -> None:
+        menu = user32.CreatePopupMenu()
+        user32.AppendMenuW(menu, MF_STRING, CMD_REPORT, "Today's report")
+        pause_label = "Resume tracking" if self.host.app.paused else "Pause tracking"
+        user32.AppendMenuW(menu, MF_STRING, CMD_PAUSE, pause_label)
+        user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+        user32.AppendMenuW(menu, MF_STRING, CMD_QUIT, "Quit")
+        pt = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        # Without this the menu does not close when the user clicks elsewhere.
+        user32.SetForegroundWindow(self.host.hwnd)
+        cmd = user32.TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                                    pt.x, pt.y, 0, self.host.hwnd, None)
+        user32.PostMessageW(self.host.hwnd, WM_NULL, 0, 0)
+        user32.DestroyMenu(menu)
+
+        if cmd == CMD_REPORT:
+            self.open_report()
+        elif cmd == CMD_PAUSE:
+            self.host.toggle_pause()
+            self._set_tip("Screen Time (paused)" if self.host.app.paused else "Screen Time")
+        elif cmd == CMD_QUIT:
+            self.host.quit()
+
+    def open_report(self) -> None:
+        """Commit what is buffered, then show the report in its own console window."""
+        self.host.app.flush(now_ms())
+        python = Path(sys.executable)
+        if python.name.lower() == "pythonw.exe":  # pythonw has no console to print to
+            python = python.with_name("python.exe")
+        package_root = str(Path(__file__).resolve().parents[1])
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, env.get("PYTHONPATH")]))
+        subprocess.Popen(
+            [str(python), "-m", "screentime", "report", "--wait", "--db", str(self.host.app.storage.path)],
+            creationflags=CREATE_NEW_CONSOLE,
+            env=env,
+        )

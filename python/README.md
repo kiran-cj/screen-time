@@ -9,14 +9,32 @@ Every dependency added later gets its own line in `bench/`, so its cost is visib
 |---|---|---|
 | `tracker.py` | The state machine: turns events into spans and state-log entries | No |
 | `storage.py` | SQLite access, batched commits, crash recovery | No |
+| `app.py` | Glue: routes events to the tracker and decides when to commit | No |
 | `config.py` | Settings and their defaults (spec section 12) | No |
 | `report.py` | Daily totals by app and category, run on demand | No |
 | `platform_win.py` | Hidden window, event hooks, lock/power/shutdown messages, last input time | Yes |
-| `tray.py` | Tray icon: pause, open report, quit | Yes |
+| `tray.py` | Tray icon: today's report, pause, quit | Yes |
 | `__main__.py` | Wires the pieces together | - |
 
-Only `platform_win.py` and `tray.py` touch the Windows API. Everything else is plain logic and is
+Only `platform_win.py` and `tray.py` touch the Windows API, through `ctypes` from the standard
+library, so the MVP has no runtime dependencies. Everything else is plain logic and is
 tested by feeding it simulated events, so the tests run on any OS.
+
+## Running it
+
+Requires Windows 10 or 11 and Python 3.11+.
+
+```
+cd python
+pip install -e .
+pythonw -m screentime            # starts in the tray, no console window
+python -m screentime report      # today's report; add --date 2026-12-08 for another day
+python -m screentime autostart on
+```
+
+Data is stored in `%LOCALAPPDATA%\ScreenTime\screentime.db`, with warnings logged next to it in
+`screentime.log`. Right-click the tray icon for today's report, pause and quit; double-click it to
+open the report.
 
 ## Development
 
