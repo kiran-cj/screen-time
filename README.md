@@ -44,7 +44,7 @@ bench/                    how resource use is measured, and the results
 
 - [x] Spec and shared schema
 - [x] Tracker state machine and SQLite storage, tested with simulated events
-- [ ] Windows event layer, tray icon and daily report
+- [x] Windows event layer, tray icon and daily report
 - [ ] Baseline benchmark (memory, CPU time, wake-ups)
 - [ ] Watching rule and background audio
 - [ ] C/C++ port and comparison
