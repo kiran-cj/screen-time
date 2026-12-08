@@ -79,22 +79,10 @@ def _autostart(enable: bool) -> int:
     if sys.platform != "win32":
         print("Autostart is Windows only.", file=sys.stderr)
         return 1
-    import winreg
+    from . import autostart
 
-    key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-    python = Path(sys.executable)
-    pythonw = python.with_name("pythonw.exe")
-    command = f'"{pythonw if pythonw.exists() else python}" -m screentime'
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
-        if enable:
-            winreg.SetValueEx(key, "ScreenTime", 0, winreg.REG_SZ, command)
-            print(f"Autostart on: {command}")
-        else:
-            try:
-                winreg.DeleteValue(key, "ScreenTime")
-            except FileNotFoundError:
-                pass
-            print("Autostart off.")
+    autostart.set_enabled(enable)
+    print(f"Autostart on: {autostart.command()}" if enable else "Autostart off.")
     return 0
 
 
