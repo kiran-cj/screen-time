@@ -1,4 +1,4 @@
-"""Tray icon with Open today's report, Pause/Resume and Quit.
+"""Tray icon with Today's report, Pause/Resume, Start with Windows and Quit.
 
 Built on ``Shell_NotifyIconW`` through ``ctypes`` and the host's hidden window, so it adds no
 dependency and no extra thread. The report opens in its own console process, keeping the
@@ -15,6 +15,7 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import autostart
 from .app import now_ms
 from .platform_win import WM_APP, user32
 
@@ -30,13 +31,13 @@ WM_CONTEXTMENU = 0x007B
 
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x1, 0x2, 0x4
-MF_STRING, MF_SEPARATOR = 0x0, 0x800
+MF_STRING, MF_SEPARATOR, MF_CHECKED = 0x0, 0x800, 0x8
 TPM_RIGHTBUTTON, TPM_RETURNCMD, TPM_NONOTIFY = 0x2, 0x100, 0x80
 IDI_APPLICATION = 32512
 CREATE_NEW_CONSOLE = 0x10
 
 TRAY_MESSAGE = WM_APP + 1
-CMD_REPORT, CMD_PAUSE, CMD_QUIT = 1, 2, 3
+CMD_REPORT, CMD_PAUSE, CMD_QUIT, CMD_AUTOSTART = 1, 2, 3, 4
 
 
 class GUID(ctypes.Structure):
@@ -127,6 +128,8 @@ class TrayIcon:
         user32.AppendMenuW(menu, MF_STRING, CMD_REPORT, "Today's report")
         pause_label = "Resume tracking" if self.host.app.paused else "Pause tracking"
         user32.AppendMenuW(menu, MF_STRING, CMD_PAUSE, pause_label)
+        auto_flags = MF_STRING | (MF_CHECKED if autostart.is_enabled() else 0)
+        user32.AppendMenuW(menu, auto_flags, CMD_AUTOSTART, "Start with Windows")
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
         user32.AppendMenuW(menu, MF_STRING, CMD_QUIT, "Quit")
         pt = wintypes.POINT()
@@ -143,6 +146,8 @@ class TrayIcon:
         elif cmd == CMD_PAUSE:
             self.host.toggle_pause()
             self._set_tip("Screen Time (paused)" if self.host.app.paused else "Screen Time")
+        elif cmd == CMD_AUTOSTART:
+            autostart.set_enabled(not autostart.is_enabled())
         elif cmd == CMD_QUIT:
             self.host.quit()
 

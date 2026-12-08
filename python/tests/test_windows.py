@@ -22,3 +22,13 @@ def test_cli_report_without_data(tmp_path, capsys):
 
     assert main(["--db", str(tmp_path / "none.db"), "report"]) == 0
     assert "No data yet" in capsys.readouterr().out
+
+
+def test_autostart_command_uses_this_interpreter():
+    import sys
+
+    from screentime import autostart
+
+    assert "-m screentime" in autostart.command()
+    assert isinstance(autostart.is_enabled(), bool)
+    assert sys.executable.rsplit("\\", 1)[0] in autostart.command()

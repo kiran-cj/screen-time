@@ -33,7 +33,7 @@ python -m screentime autostart on
 ```
 
 Data is stored in `%LOCALAPPDATA%\ScreenTime\screentime.db`, with warnings logged next to it in
-`screentime.log`. Right-click the tray icon for today's report, pause and quit; double-click it to
+`screentime.log`. Right-click the tray icon for today's report, pause, "Start with Windows" and quit; double-click it to
 open the report.
 
 ## Development
