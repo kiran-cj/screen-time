@@ -93,38 +93,39 @@ class LASTINPUTINFO(ctypes.Structure):
 def _declare() -> None:
     """Give every function exact signatures: handles are pointer-sized on 64-bit Windows."""
     H, U, D, B = wintypes.HANDLE, wintypes.UINT, wintypes.DWORD, wintypes.BOOL
-    sigs = {
-        user32.RegisterClassW: ([ctypes.POINTER(WNDCLASSW)], wintypes.ATOM),
-        user32.CreateWindowExW: ([D, wintypes.LPCWSTR, wintypes.LPCWSTR, D, ctypes.c_int, ctypes.c_int,
+    # ctypes function pointers are not hashable, so this is a list rather than a dict.
+    sigs = [
+        (user32.RegisterClassW, [ctypes.POINTER(WNDCLASSW)], wintypes.ATOM),
+        (user32.CreateWindowExW, [D, wintypes.LPCWSTR, wintypes.LPCWSTR, D, ctypes.c_int, ctypes.c_int,
                                   ctypes.c_int, ctypes.c_int, wintypes.HWND, wintypes.HMENU,
                                   wintypes.HINSTANCE, wintypes.LPVOID], wintypes.HWND),
-        user32.DefWindowProcW: ([wintypes.HWND, U, wintypes.WPARAM, wintypes.LPARAM], LRESULT),
-        user32.DestroyWindow: ([wintypes.HWND], B),
-        user32.PostQuitMessage: ([ctypes.c_int], None),
-        user32.PostMessageW: ([wintypes.HWND, U, wintypes.WPARAM, wintypes.LPARAM], B),
-        user32.GetMessageW: ([ctypes.POINTER(wintypes.MSG), wintypes.HWND, U, U], B),
-        user32.TranslateMessage: ([ctypes.POINTER(wintypes.MSG)], B),
-        user32.DispatchMessageW: ([ctypes.POINTER(wintypes.MSG)], LRESULT),
-        user32.SetWinEventHook: ([D, D, wintypes.HMODULE, WINEVENTPROC, D, D, D], H),
-        user32.UnhookWinEvent: ([H], B),
-        user32.GetForegroundWindow: ([], wintypes.HWND),
-        user32.GetWindowThreadProcessId: ([wintypes.HWND, ctypes.POINTER(D)], D),
-        user32.EnumChildWindows: ([wintypes.HWND, WNDENUMPROC, wintypes.LPARAM], B),
-        user32.GetLastInputInfo: ([ctypes.POINTER(LASTINPUTINFO)], B),
-        user32.SetTimer: ([wintypes.HWND, ctypes.c_size_t, U, wintypes.LPVOID], ctypes.c_size_t),
-        user32.KillTimer: ([wintypes.HWND, ctypes.c_size_t], B),
-        user32.OpenInputDesktop: ([D, B, D], H),
-        user32.CloseDesktop: ([H], B),
-        kernel32.GetModuleHandleW: ([wintypes.LPCWSTR], wintypes.HMODULE),
-        kernel32.GetTickCount: ([], D),
-        kernel32.OpenProcess: ([D, B, D], H),
-        kernel32.CloseHandle: ([H], B),
-        kernel32.QueryFullProcessImageNameW: ([H, D, wintypes.LPWSTR, ctypes.POINTER(D)], B),
-        kernel32.CreateMutexW: ([wintypes.LPVOID, B, wintypes.LPCWSTR], H),
-        wtsapi32.WTSRegisterSessionNotification: ([wintypes.HWND, D], B),
-        wtsapi32.WTSUnRegisterSessionNotification: ([wintypes.HWND], B),
-    }
-    for fn, (args, res) in sigs.items():
+        (user32.DefWindowProcW, [wintypes.HWND, U, wintypes.WPARAM, wintypes.LPARAM], LRESULT),
+        (user32.DestroyWindow, [wintypes.HWND], B),
+        (user32.PostQuitMessage, [ctypes.c_int], None),
+        (user32.PostMessageW, [wintypes.HWND, U, wintypes.WPARAM, wintypes.LPARAM], B),
+        (user32.GetMessageW, [ctypes.POINTER(wintypes.MSG), wintypes.HWND, U, U], B),
+        (user32.TranslateMessage, [ctypes.POINTER(wintypes.MSG)], B),
+        (user32.DispatchMessageW, [ctypes.POINTER(wintypes.MSG)], LRESULT),
+        (user32.SetWinEventHook, [D, D, wintypes.HMODULE, WINEVENTPROC, D, D, D], H),
+        (user32.UnhookWinEvent, [H], B),
+        (user32.GetForegroundWindow, [], wintypes.HWND),
+        (user32.GetWindowThreadProcessId, [wintypes.HWND, ctypes.POINTER(D)], D),
+        (user32.EnumChildWindows, [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM], B),
+        (user32.GetLastInputInfo, [ctypes.POINTER(LASTINPUTINFO)], B),
+        (user32.SetTimer, [wintypes.HWND, ctypes.c_size_t, U, wintypes.LPVOID], ctypes.c_size_t),
+        (user32.KillTimer, [wintypes.HWND, ctypes.c_size_t], B),
+        (user32.OpenInputDesktop, [D, B, D], H),
+        (user32.CloseDesktop, [H], B),
+        (kernel32.GetModuleHandleW, [wintypes.LPCWSTR], wintypes.HMODULE),
+        (kernel32.GetTickCount, [], D),
+        (kernel32.OpenProcess, [D, B, D], H),
+        (kernel32.CloseHandle, [H], B),
+        (kernel32.QueryFullProcessImageNameW, [H, D, wintypes.LPWSTR, ctypes.POINTER(D)], B),
+        (kernel32.CreateMutexW, [wintypes.LPVOID, B, wintypes.LPCWSTR], H),
+        (wtsapi32.WTSRegisterSessionNotification, [wintypes.HWND, D], B),
+        (wtsapi32.WTSUnRegisterSessionNotification, [wintypes.HWND], B),
+    ]
+    for fn, args, res in sigs:
         fn.argtypes, fn.restype = args, res
     try:  # Windows 8+: a timer Windows may delay slightly to batch wake-ups.
         user32.SetCoalescableTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, U, wintypes.LPVOID, U]
