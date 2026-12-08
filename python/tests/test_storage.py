@@ -84,3 +84,15 @@ def test_end_to_end_with_tracker(db):
         ("chrome.exe", 80_000),
     ]
     assert rows(db, "SELECT COUNT(*) FROM state_log") == [(2,)]
+
+
+def test_new_seed_version_adds_new_defaults(tmp_path):
+    a = Storage(tmp_path / "v.db")
+    a.conn.execute("DELETE FROM categories WHERE exe = 'claude.exe'")
+    a.conn.execute("UPDATE categories SET category = 'Work' WHERE exe = 'code.exe'")
+    a.conn.execute("UPDATE meta SET value = '1' WHERE key = 'categories_seeded'")  # older seed
+    a.close()
+    b = Storage(tmp_path / "v.db")
+    assert rows(b, "SELECT category FROM categories WHERE exe = 'claude.exe'") == [("Productivity",)]
+    assert rows(b, "SELECT category FROM categories WHERE exe = 'code.exe'") == [("Work",)]
+    b.close()

@@ -26,6 +26,8 @@ from .tracker import (
 )
 
 SCHEMA_VERSION = 1
+SEED_VERSION = 2
+"""Bump when seed_categories.sql gains apps, so existing databases pick them up."""
 IMPLEMENTATION = "python"
 
 
@@ -57,11 +59,12 @@ class Storage:
         version = int(self.get_meta("schema_version") or 0)
         if version != SCHEMA_VERSION:
             raise RuntimeError(f"Unsupported schema version {version}; expected {SCHEMA_VERSION}")
-        if self.get_meta("categories_seeded") is None:
-            # Seed once only, so categories the user deletes stay deleted.
+        if int(self.get_meta("categories_seeded") or 0) < SEED_VERSION:
+            # Seed once per seed version: INSERT OR IGNORE keeps the user's edits, and
+            # categories the user deletes stay deleted until the defaults change again.
             seed = (folder / "seed_categories.sql").read_text(encoding="utf-8")
             self.conn.executescript(f"BEGIN; {seed} COMMIT;")
-            self._set_meta("categories_seeded", "1")
+            self._set_meta("categories_seeded", str(SEED_VERSION))
         self._set_meta("implementation", IMPLEMENTATION)
 
     def close(self) -> None:

@@ -92,6 +92,8 @@ def _open_span_rows(conn: sqlite3.Connection) -> list[tuple]:
 
 
 def format_duration(ms: int) -> str:
+    if 0 < ms < 60_000:
+        return f"{max(1, round(ms / 1000))} s"
     minutes = round(ms / 60_000)
     hours, minutes = divmod(minutes, 60)
     return f"{hours} h {minutes:02d} m" if hours else f"{minutes} m"

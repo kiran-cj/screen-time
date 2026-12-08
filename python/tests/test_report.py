@@ -50,5 +50,7 @@ def test_open_span_counts_up_to_last_checkpoint(db):
 
 def test_format_duration():
     assert format_duration(0) == "0 m"
+    assert format_duration(400) == "1 s"
+    assert format_duration(45_000) == "45 s"
     assert format_duration(59 * MIN) == "59 m"
     assert format_duration(125 * MIN) == "2 h 05 m"
