@@ -29,6 +29,6 @@ def test_autostart_command_uses_this_interpreter():
 
     from screentime import autostart
 
-    assert "-m screentime" in autostart.command()
+    assert autostart.launch_code() in autostart.command()
     assert isinstance(autostart.is_enabled(), bool)
     assert sys.executable.rsplit("\\", 1)[0] in autostart.command()

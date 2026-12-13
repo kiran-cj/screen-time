@@ -53,7 +53,19 @@ def _run(db: Path) -> int:
     if not acquire_single_instance():
         print("Screen Time is already running.", file=sys.stderr)
         return 1
-    WindowsHost(App(Storage(db))).run()
+    try:
+        from . import autostart
+
+        if autostart.refresh():
+            logging.warning("Updated the Start with Windows entry to %s", autostart.command())
+    except OSError:
+        logging.exception("Could not check the Start with Windows entry")
+    try:
+        WindowsHost(App(Storage(db))).run()
+    except Exception:
+        # Under pythonw there is no console, so without this a crash at sign-in leaves no trace.
+        logging.exception("The tracker stopped with an error")
+        raise
     return 0
 
 
