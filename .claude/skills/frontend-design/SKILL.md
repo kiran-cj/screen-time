@@ -74,7 +74,9 @@ One tell alone says little; **stacking** is what reads as AI. Most AI pages show
 - Filler sparklines or icons on stat cards.
 - **Invented content:** fake stats, logos, testimonials, prices, guarantees. If there's no proof, omit the section.
 
-**The four stock "flavors"** (recoloring only moves you between them): purple-gradient SaaS, dark glass, bento grid, cream and serif.
+**The three stock "flavors"** (recoloring only moves you between them): purple-gradient SaaS, bento grid, cream and serif.
+
+Dark themes are fine. A dark UI is a valid direction when it suits the product; only the frosted-glass and glow effects listed above count as tells.
 
 ## 2. Workflow
 
