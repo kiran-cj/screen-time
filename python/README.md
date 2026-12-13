@@ -36,6 +36,12 @@ Data is stored in `%LOCALAPPDATA%\ScreenTime\screentime.db`, with warnings logge
 `screentime.log`. Right-click the tray icon for today's report, pause, "Start with Windows" and quit; double-click it to
 open the report.
 
+"Start with Windows" adds a `ScreenTime` entry to the per-user Run key (it shows in Task
+Manager's Startup apps). Windows runs that entry from `C:\Windows\System32`, so the command
+points at the package folder directly rather than relying on the working directory. Each time
+the tracker starts it rewrites an outdated entry, and if it crashes at sign-in the error goes
+to `screentime.log`.
+
 ## Development
 
 ```
