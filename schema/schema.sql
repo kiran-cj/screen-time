@@ -44,14 +44,33 @@ CREATE TABLE IF NOT EXISTS state_log (
 
 CREATE INDEX IF NOT EXISTS idx_state_log_at ON state_log (at_utc);
 
+-- One row per category shown in the window: its colour and its place in the list.
+-- `categories.category` refers to `name` by value, so renaming updates both tables together.
+-- `is_other` marks the fallback for apps with no category; it cannot be deleted.
+CREATE TABLE IF NOT EXISTS category_defs (
+    name      TEXT    PRIMARY KEY CHECK (length(name) > 0),
+    color     TEXT    NOT NULL UNIQUE CHECK (color GLOB '#[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]'),
+    sort      INTEGER NOT NULL,
+    is_other  INTEGER NOT NULL DEFAULT 0 CHECK (is_other IN (0, 1))
+);
+
+-- Where each app's exe lives, so the window can show its icon.
+CREATE TABLE IF NOT EXISTS app_paths (
+    exe   TEXT PRIMARY KEY CHECK (exe = lower(exe)),
+    path  TEXT NOT NULL
+);
+
 -- Key/value store. Known keys:
 --   schema_version   integer, currently 1
 --   implementation   'python' or 'cpp'
 --   last_seen        ms UTC, refreshed periodically for crash recovery
 --   open_span        JSON of the span currently open, so it survives a crash
+--   paused           '1' while tracking is paused from the tray or the window
+--   ui_theme         'dark' or 'light'
+--   ui_pos           'x,y' of the window's last position
 CREATE TABLE IF NOT EXISTS meta (
     key    TEXT PRIMARY KEY,
     value  TEXT NOT NULL
 );
 
-INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '1');
+INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '2');

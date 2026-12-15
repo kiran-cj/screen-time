@@ -25,8 +25,8 @@ from .tracker import (
     split_at_midnight,
 )
 
-SCHEMA_VERSION = 1
-SEED_VERSION = 2
+SCHEMA_VERSION = 2
+SEED_VERSION = 3
 """Bump when seed_categories.sql gains apps, so existing databases pick them up."""
 IMPLEMENTATION = "python"
 
@@ -46,10 +46,14 @@ class Storage:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         # isolation_level=None: we open transactions explicitly, so each flush is one commit.
         self.conn = sqlite3.connect(str(path), isolation_level=None)
+        # The window process writes too (category edits), so wait briefly instead of failing.
+        self.conn.execute("PRAGMA busy_timeout = 2000")
         self.conn.execute("PRAGMA journal_mode = WAL")
         self.conn.execute("PRAGMA synchronous = NORMAL")
         self._spans: list[Span] = []
         self._states: list[StateChange] = []
+        self._paths: dict[str, str] = {}
+        self._known_paths: set[str] = set()
         self._init_schema(schema or schema_dir())
 
     # ------------------------------------------------------------- lifecycle
@@ -57,6 +61,10 @@ class Storage:
     def _init_schema(self, folder: Path) -> None:
         self.conn.executescript((folder / "schema.sql").read_text(encoding="utf-8"))
         version = int(self.get_meta("schema_version") or 0)
+        if version == 1:
+            # Version 2 only added tables, which the script above has just created.
+            self._set_meta("schema_version", "2")
+            version = 2
         if version != SCHEMA_VERSION:
             raise RuntimeError(f"Unsupported schema version {version}; expected {SCHEMA_VERSION}")
         if int(self.get_meta("categories_seeded") or 0) < SEED_VERSION:
@@ -78,6 +86,12 @@ class Storage:
     def add_state(self, change: StateChange) -> None:
         self._states.append(change)
 
+    def note_app_path(self, exe: str, path: str) -> None:
+        """Remember where an exe lives (for its icon). Written with the next flush."""
+        if exe not in self._known_paths:
+            self._known_paths.add(exe)
+            self._paths[exe] = path
+
     @property
     def pending(self) -> int:
         return len(self._spans) + len(self._states)
@@ -93,6 +107,11 @@ class Storage:
                 "INSERT INTO state_log (at_utc, from_state, to_state, reason) VALUES (?, ?, ?, ?)",
                 [(c.at_utc, c.from_state.value, c.to_state.value, c.reason.value) for c in self._states],
             )
+            self.conn.executemany(
+                "INSERT INTO app_paths (exe, path) VALUES (?, ?) "
+                "ON CONFLICT(exe) DO UPDATE SET path = excluded.path",
+                list(self._paths.items()),
+            )
             self._set_meta("last_seen", str(now))
             self._set_meta("state", state.value)
             if open_span is None:
@@ -105,6 +124,7 @@ class Storage:
                 )
         self._spans.clear()
         self._states.clear()
+        self._paths.clear()
 
     # --------------------------------------------------------- crash recovery
 
@@ -149,6 +169,9 @@ class Storage:
     def get_meta(self, key: str) -> str | None:
         row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return row[0] if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        self._set_meta(key, value)
 
     def _set_meta(self, key: str, value: str) -> None:
         self.conn.execute(

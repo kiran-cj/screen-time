@@ -50,3 +50,13 @@ INSERT OR IGNORE INTO categories (exe, display_name, category) VALUES
     ('explorer.exe',            'Desktop',              'System'),
     ('systemsettings.exe',      'Settings',             'System'),
     ('taskmgr.exe',             'Task Manager',         'System');
+
+-- Colours and default order for the window. Colours must be unique (upper-case hex).
+INSERT OR IGNORE INTO category_defs (name, color, sort, is_other) VALUES
+    ('Development',   '#5B9CF0', 1, 0),
+    ('Browsing',      '#E3A23F', 2, 0),
+    ('Productivity',  '#5FBF74', 3, 0),
+    ('Social',        '#A785DD', 4, 0),
+    ('Entertainment', '#DE6A7C', 5, 0),
+    ('System',        '#8FA3B8', 6, 0),
+    ('Other',         '#8A8A8A', 7, 1);
