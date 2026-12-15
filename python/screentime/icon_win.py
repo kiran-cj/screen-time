@@ -5,12 +5,11 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 
+from .ui_logic import ICON_ACCENT as ACCENT
 from .ui_logic import checker_pixels
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
-
-ACCENT = (0xF2, 0xB8, 0x4B)
 
 
 class BITMAPINFOHEADER(ctypes.Structure):

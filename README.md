@@ -5,6 +5,12 @@ A lightweight screen time tracker for Windows, in the spirit of Screen Time on i
 The tracker sits in the system tray, records which app is in the foreground and for how long,
 and answers the simple question "how much did I actually use this laptop today, and on what?"
 
+## Download
+
+Get **ScreenTime.exe** from the [latest release](https://github.com/kiran-cj/screen-time/releases/latest)
+and double-click it. It needs Windows 10 or 11 and nothing else: Python is bundled inside. It
+isn't code-signed yet, so SmartScreen may warn first; click **More info**, then **Run anyway**.
+
 ## Design goals
 
 - **Only foreground use counts.** Visible apps count; downloads, updates and other background
@@ -61,7 +67,9 @@ Merging a PR with one of these labels publishes a GitHub Release; merges without
 | `release:major` | 0.1.0 → 1.0.0 (breaking changes) |
 
 The release workflow reruns the tests on Windows, tags `vX.Y.Z`, writes the notes from the PRs
-merged since the last release, and attaches `screen-time-vX.Y.Z.zip` with the version stamped in.
+merged since the last release, and attaches `ScreenTime.exe` (built with PyInstaller on Windows
+and smoke-tested) plus `screen-time-vX.Y.Z.zip`, both with the version stamped in. Every PR's
+test run also builds the exe, so you can download it from the run's artifacts and try it first.
 For work pushed straight to `main`, run the **release** workflow by hand from the Actions tab.
 Tags are the source of truth for versions; the first release uses `__version__` (0.1.0).
 

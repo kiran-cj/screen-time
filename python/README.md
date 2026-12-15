@@ -20,6 +20,7 @@ Every dependency added later gets its own line in `bench/`, so its cost is visib
 | `gfx.py` | The drawing interface, and a Pillow version of it for tests and screenshots | No |
 | `gfx_win.py` | The same drawing interface on GDI+ (shapes) and GDI (ClearType text) | Yes |
 | `window.py` | The Screen Time window: a fixed 380 x 520 Win32 window hosting the view | Yes |
+| `launch.py` | How the app starts copies of itself, from source or as ScreenTime.exe | No |
 | `demo.py` | A made-up database and offscreen renders | No |
 | `__main__.py` | Wires the pieces together | - |
 
@@ -66,6 +67,18 @@ Manager's Startup apps). Windows runs that entry from `C:\Windows\System32`, so 
 points at the package folder directly rather than relying on the working directory. Each time
 the tracker starts it rewrites an outdated entry, and if it crashes at sign-in the error goes
 to `screentime.log`.
+
+## Building ScreenTime.exe
+
+```
+cd python
+pip install pyinstaller
+python packaging\build_exe.py     # writes dist\ScreenTime.exe
+```
+
+A single-file, windowed exe with Python, the package, the schema and the checker icon inside.
+PyInstaller is only a build tool; the app still has no runtime dependencies. Inside the exe, the
+window, the report and Start with Windows run the exe itself instead of `python -m screentime`.
 
 ## Development
 

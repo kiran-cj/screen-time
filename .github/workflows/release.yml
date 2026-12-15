@@ -25,10 +25,12 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     outputs:
-      bump: ${{ steps.bump.outputs.bump }}
       sha: ${{ steps.bump.outputs.sha }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - id: bump
         env:
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
@@ -44,10 +46,25 @@ jobs:
             echo "sha=$MERGE_SHA" >> "$GITHUB_OUTPUT"
             [ -n "$bump" ] || echo "No release:* label on this PR; nothing to release."
           fi
+      - id: version
+        if: steps.bump.outputs.bump != ''
+        env:
+          BUMP: ${{ steps.bump.outputs.bump }}
+          SHA: ${{ steps.bump.outputs.sha }}
+        run: |
+          git checkout -q "$SHA"
+          version=$(python .github/scripts/release.py next "$BUMP")
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "::error::Tag v$version already exists. Bump the version in python/screentime/__init__.py or pick a bigger bump."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Releasing v$version"
 
-  test:
+  build:
+    # Tests the release commit on Windows, then builds ScreenTime.exe with the version stamped in.
     needs: plan
-    if: needs.plan.outputs.bump != ''
+    if: needs.plan.outputs.version != ''
     runs-on: windows-latest
     defaults:
       run:
@@ -59,33 +76,36 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: pip install pytest ruff
+      - run: python ../.github/scripts/release.py stamp "${{ needs.plan.outputs.version }}" ..
+      - run: pip install pytest ruff pyinstaller==6.22.3
       - run: ruff check .
       - run: python -m pytest -q
+      - run: python packaging/build_exe.py
+      - run: ./packaging/smoke_test.ps1
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScreenTime-exe
+          path: python/dist/ScreenTime.exe
+          if-no-files-found: error
 
   release:
-    needs: [plan, test]
+    needs: [plan, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      SHA: ${{ needs.plan.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.plan.outputs.sha }}
-          fetch-depth: 0
-      - name: Work out the version
-        id: version
-        run: |
-          version=$(python .github/scripts/release.py next "${{ needs.plan.outputs.bump }}")
-          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
-            echo "::error::Tag v$version already exists. Bump the version in python/screentime/__init__.py or pick a bigger bump."
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "Releasing v$version"
-      - name: Build the zip
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ScreenTime-exe
+          path: dist
+      - name: Build the source zip
         run: |
           name="screen-time-v$VERSION"
           mkdir -p "dist/$name"
@@ -97,22 +117,22 @@ jobs:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
-          SHA: ${{ needs.plan.outputs.sha }}
         run: |
           cat > notes-header.md <<NOTES
-          ## Install
+          ## Download
 
-          Needs Windows 10 or 11 and Python 3.11+. Unzip \`screen-time-v$VERSION.zip\`, then:
+          **[ScreenTime.exe](https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/ScreenTime.exe)**
+          for Windows 10 and 11. Nothing else to install: double-click it and Screen Time starts
+          in the tray. Right-click the tray icon and pick **Start with Windows** to keep it running.
 
-          \`\`\`
-          cd screen-time-v$VERSION\\python
-          pip install .
-          pythonw -m screentime
-          \`\`\`
+          The exe isn't code-signed yet, so Windows SmartScreen may say it "protected your PC".
+          Click **More info**, then **Run anyway**.
+
+          From source instead (Python 3.11+): unzip \`screen-time-v$VERSION.zip\`, then
+          \`cd screen-time-v$VERSION\\python\`, \`pip install .\`, \`pythonw -m screentime\`.
 
           NOTES
-          gh release create "v$VERSION" "dist/screen-time-v$VERSION.zip" \
+          gh release create "v$VERSION" dist/ScreenTime.exe "dist/screen-time-v$VERSION.zip" \
             --target "$SHA" \
             --title "Screen Time v$VERSION" \
             --notes-file notes-header.md \

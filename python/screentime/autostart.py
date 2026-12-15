@@ -7,7 +7,8 @@ they cannot receive foreground or session events.
 from __future__ import annotations
 
 import sys
-from pathlib import Path
+
+from . import launch
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 VALUE_NAME = "ScreenTime"
@@ -21,9 +22,9 @@ def command() -> str:
     The command therefore puts the package's own folder on ``sys.path`` first, which works
     whether or not it was installed, and from any working directory.
     """
-    python = Path(sys.executable)
-    pythonw = python.with_name("pythonw.exe")
-    exe = pythonw if pythonw.exists() else python
+    if launch.is_frozen():
+        return f'"{sys.executable}"'
+    exe = launch.interpreter(console=False)
     # A path with an apostrophe makes repr() use double quotes; escape them for the command line.
     code = launch_code().replace('"', '\\"')
     return f'"{exe}" -c "{code}"'
@@ -31,9 +32,8 @@ def command() -> str:
 
 def launch_code() -> str:
     """Python code that starts the tracker from any working directory."""
-    package_root = Path(__file__).resolve().parents[1]
     return (
-        f"import sys; sys.path.insert(0, {str(package_root)!r}); "
+        f"import sys; sys.path.insert(0, {str(launch.package_root())!r}); "
         "from screentime.__main__ import main; sys.exit(main())"
     )
 

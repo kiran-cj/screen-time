@@ -32,6 +32,8 @@ def main(argv: list[str] | None = None) -> int:
     auto.add_argument("mode", choices=["on", "off"])
     args = parser.parse_args(argv)
 
+    if args.command in ("report", "autostart"):
+        _ensure_console()
     if args.command == "report":
         return _report(args.db, args.date, args.wait)
     if args.command == "autostart":
@@ -39,6 +41,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "window":
         return _window(args.db)
     return _run(args.db)
+
+
+def _ensure_console() -> None:
+    """Give the windowed ScreenTime.exe a console to print to; from source there already is one."""
+    if sys.platform != "win32" or sys.stdout is not None:
+        return
+    import ctypes
+
+    ctypes.windll.kernel32.AllocConsole()
+    sys.stdout = sys.stderr = open("CONOUT$", "w", encoding="utf-8", errors="replace")
+    sys.stdin = open("CONIN$", encoding="utf-8", errors="replace")
 
 
 def _run(db: Path) -> int:

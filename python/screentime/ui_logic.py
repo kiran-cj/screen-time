@@ -253,6 +253,10 @@ class TextField:
 # ---------------------------------------------------------------------------- icon
 
 
+ICON_ACCENT = (0xF2, 0xB8, 0x4B)
+"""The checker icon's colour (tray, window and ScreenTime.exe)."""
+
+
 def checker_pixels(size: int) -> list[bool]:
     """Which pixels are lit: a 3 x 3 checker with the corners and centre filled."""
     margin = max(1, size // 8)

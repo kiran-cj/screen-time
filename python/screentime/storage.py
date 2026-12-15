@@ -14,6 +14,7 @@ import sqlite3
 from collections.abc import Callable
 from pathlib import Path
 
+from . import launch
 from .tracker import (
     OpenSpan,
     Reason,
@@ -36,6 +37,8 @@ def schema_dir() -> Path:
     override = os.environ.get("SCREENTIME_SCHEMA_DIR")
     if override:
         return Path(override)
+    if launch.is_frozen():
+        return launch.bundle_dir() / "schema"
     return Path(__file__).resolve().parents[2] / "schema"
 
 
