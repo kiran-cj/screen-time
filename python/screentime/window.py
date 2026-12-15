@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 from ctypes import wintypes
 from datetime import date, datetime
 from pathlib import Path
 
-from . import gfx_win, icon_win
-from .platform_win import FLUSH_MESSAGE, PAUSE_MESSAGE, last_input_utc
+from . import gfx_win, icon_win, launch, updates
+from .platform_win import FLUSH_MESSAGE, PAUSE_MESSAGE, UPDATE_MESSAGE, UPDATE_REQUESTS, last_input_utc
 from .storage import Storage
 from .ui_logic import Theme
 from .uidata import UiData
@@ -65,7 +66,9 @@ ERROR_CLASS_ALREADY_EXISTS = 1410
 DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR = 20, 35, 36
 ICON_SMALL, ICON_BIG, WM_SETICON = 0, 1, 0x0080
 
-ANIM_TIMER, REFRESH_TIMER, RELOAD_TIMER, IDLE_TIMER = 1, 2, 3, 4
+ANIM_TIMER, REFRESH_TIMER, RELOAD_TIMER, IDLE_TIMER, UPDATE_TIMER = 1, 2, 3, 4, 5
+UPDATE_POLL_MS = 500
+"""How often update.json's timestamp is looked at, to follow a check or download."""
 ANIM_MS, REFRESH_MS, RELOAD_DELAY_MS, IDLE_POLL_MS = 16, 60_000, 400, 2_000
 IDLE_AFTER_MS = 3 * 60_000
 """Same 3 minutes the tracker uses before it counts you as idle."""
@@ -212,6 +215,9 @@ class ScreenTimeWindow:
         self._today = date.today()
         self.flush_msg = user32.RegisterWindowMessageW(FLUSH_MESSAGE)
         self.pause_msg = user32.RegisterWindowMessageW(PAUSE_MESSAGE)
+        self.update_msg = user32.RegisterWindowMessageW(UPDATE_MESSAGE)
+        self._update_file = updates.state_path(self.db)
+        self._update_mtime = self._mtime()
         self.view = ScreenTimeView(self.data, self)
 
     # ------------------------------------------------------------ host API
@@ -263,6 +269,35 @@ class ScreenTimeWindow:
     def theme_changed(self, theme: Theme) -> None:
         self._apply_caption(theme)
 
+    def update_state(self) -> updates.UpdateState:
+        return updates.UpdateState.load(self._update_file)
+
+    def update_request(self, what: str) -> None:
+        tracker = self._tracker()
+        if tracker:
+            user32.PostMessageW(tracker, self.update_msg, UPDATE_REQUESTS[what], 0)
+
+    def can_install(self) -> bool:
+        return launch.is_frozen()
+
+    def open_url(self, url: str) -> None:
+        if url.startswith("https://"):
+            os.startfile(url)  # noqa: S606 - opens the default browser
+
+    def _mtime(self) -> float:
+        try:
+            return self._update_file.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def _poll_update(self) -> None:
+        mtime = self._mtime()
+        if mtime != self._update_mtime:
+            state = updates.UpdateState.read(self._update_file)
+            if state is not None:  # else caught mid-write: try again on the next poll
+                self._update_mtime = mtime
+                self.view.update_changed(state)
+
     def set_cursor(self, name: str) -> None:
         self._cursor = user32.LoadCursorW(None, ctypes.c_void_p(CURSORS.get(name, CURSORS["arrow"])))
         user32.SetCursor(self._cursor)
@@ -301,6 +336,7 @@ class ScreenTimeWindow:
         self._refresh()
         user32.SetTimer(self.hwnd, REFRESH_TIMER, REFRESH_MS, None)
         user32.SetTimer(self.hwnd, IDLE_TIMER, IDLE_POLL_MS, None)
+        user32.SetTimer(self.hwnd, UPDATE_TIMER, UPDATE_POLL_MS, None)
 
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -501,6 +537,8 @@ class ScreenTimeWindow:
                 v.reload()
             elif wparam == IDLE_TIMER:
                 self._poll_idle()
+            elif wparam == UPDATE_TIMER:
+                self._poll_update()
             return 0
         if msg == WM_ACTIVATEAPP and wparam and not v.idle:
             self._refresh()

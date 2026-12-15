@@ -3,6 +3,8 @@
     python .github/scripts/release.py bump <labels-json>     prints patch, minor, major or nothing
     python .github/scripts/release.py next <patch|minor|major> prints the next version, e.g. 0.2.0
     python .github/scripts/release.py stamp <version> <dir>  writes the version into <dir>'s package
+    python .github/scripts/release.py notes                  prints the "What's new" block for the
+                                                             release notes, from $PR_BODY or $MANUAL_NOTES
 
 Git tags (v1.2.3) are the source of truth for released versions. The first release uses the
 version already in screentime/__init__.py.
@@ -11,6 +13,7 @@ version already in screentime/__init__.py.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -56,6 +59,38 @@ def stamp(version: str, root: Path) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+WHATS_NEW_HEADING = re.compile(r"^#{1,6}\s*what'?s new\s*$", re.I)
+HEADING = re.compile(r"^#{1,6}\s")
+BULLET = re.compile(r"^\s*[-*]\s+(.+?)\s*$")
+COMMENT = re.compile(r"<!--.*?-->", re.S)
+
+
+def whats_new_from_pr(body: str) -> list[str]:
+    """The bullets under a PR body's "What's new" heading (template comments ignored)."""
+    items, inside = [], False
+    for line in COMMENT.sub("", body.replace("\r\n", "\n")).splitlines():
+        if WHATS_NEW_HEADING.match(line.strip()):
+            inside = True
+        elif HEADING.match(line.strip()):
+            inside = False
+        elif inside and (m := BULLET.match(line)):
+            items.append(m.group(1))
+    return items
+
+
+def whats_new_from_input(text: str) -> list[str]:
+    """The manual run's one-line box: items separated by semicolons."""
+    return [part.strip(" -*") for part in text.split(";") if part.strip(" -*")]
+
+
+def whats_new_block(items: list[str]) -> str:
+    """Markdown for the top of the release notes. The app reads the part between the markers."""
+    if not items:
+        return ""
+    bullets = "\n".join(f"- {item}" for item in items)
+    return f"## What's new\n\n<!-- whats-new -->\n{bullets}\n<!-- /whats-new -->\n\n"
+
+
 def main(argv: list[str]) -> int:
     cmd, *rest = argv
     if cmd == "bump":
@@ -65,6 +100,13 @@ def main(argv: list[str]) -> int:
         print(next_version(tags.stdout.splitlines(), rest[0], current_version()))
     elif cmd == "stamp":
         stamp(rest[0], Path(rest[1]))
+    elif cmd == "notes":
+        manual = os.environ.get("MANUAL_NOTES", "")
+        if manual.strip():
+            items = whats_new_from_input(manual)
+        else:
+            items = whats_new_from_pr(os.environ.get("PR_BODY", ""))
+        sys.stdout.write(whats_new_block(items))
     else:
         raise SystemExit(f"Unknown command {cmd}")
     return 0

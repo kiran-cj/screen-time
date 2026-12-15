@@ -20,6 +20,7 @@ Every dependency added later gets its own line in `bench/`, so its cost is visib
 | `gfx.py` | The drawing interface, and a Pillow version of it for tests and screenshots | No |
 | `gfx_win.py` | The same drawing interface on GDI+ (shapes) and GDI (ClearType text) | Yes |
 | `window.py` | The Screen Time window: a fixed 380 x 520 Win32 window hosting the view | Yes |
+| `updates.py` | Checks GitHub for a newer ScreenTime.exe, downloads it and swaps it in | No |
 | `launch.py` | How the app starts copies of itself, from source or as ScreenTime.exe | No |
 | `demo.py` | A made-up database and offscreen renders | No |
 | `__main__.py` | Wires the pieces together | - |
@@ -61,6 +62,12 @@ stays small; closing it leaves the tracker running.
   product name, or a Store app's package name), else the exe name. A name you type wins
   everywhere, including the report.
 - **Settings**: dark or light theme, Start with Windows, Pause tracking, and where the data is.
+- **Updates** (in Settings): Check for updates, a What's new page, and Install, which downloads the
+  new ScreenTime.exe, swaps it in and restarts. "Update automatically" (off by default) checks at
+  08:00 UTC each day, or at the next start or wake if the PC was off, downloads straight away and
+  restarts once you've been idle for 3 minutes. A check is one anonymous request to GitHub's
+  public releases API; nothing about you or your data is sent. Run from source, the app only
+  checks and links to the release page.
 - While open it asks the tracker to write what it has buffered and refreshes every minute. After
   3 minutes without input it stops refreshing (yellow square in the footer) until you're back.
 
