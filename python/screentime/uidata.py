@@ -82,7 +82,7 @@ class View:
     average_ms: int | None
     """Daily average from earlier days; None until there are enough of them."""
     compare_pct: int | None
-    """Day: against the daily average. Week: against the previous week's total."""
+    """Day: against the daily average. Week: time per day so far against the week before's."""
     per_day_ms: int | None = None
     """Week only: this week's total divided by the days it covers so far."""
     has_prev: bool = False
@@ -307,7 +307,7 @@ class UiData:
         first = self.first_day()
         return View("week", monday, buckets, total, sum(b.idle_ms for b in buckets),
                     _merge(buckets), apps, self.daily_average(monday, now_ms),
-                    _pct(total, prev_total) if prev_total else None,
+                    _pct(total * 7 // days_covered, prev_total) if prev_total else None,
                     per_day_ms=total // days_covered,
                     has_prev=first is not None and monday > week_start(first),
                     has_next=monday + timedelta(days=7) <= today)

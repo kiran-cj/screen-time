@@ -2,6 +2,7 @@
 
     python -m screentime                  run the tracker in the tray (use pythonw for no console)
     python -m screentime report [--date]  print a day's report
+    python -m screentime window           open the Screen Time window (the tray's double-click)
     python -m screentime autostart on|off start the tracker when you sign in
 """
 
@@ -25,6 +26,8 @@ def main(argv: list[str] | None = None) -> int:
     rep.add_argument("--date", type=date.fromisoformat, default=date.today(), help="YYYY-MM-DD")
     rep.add_argument("--db", type=Path, default=argparse.SUPPRESS, help="database file")
     rep.add_argument("--wait", action="store_true", help=argparse.SUPPRESS)
+    win = sub.add_parser("window", help="open the Screen Time window")
+    win.add_argument("--db", type=Path, default=argparse.SUPPRESS, help="database file")
     auto = sub.add_parser("autostart", help="start the tracker when you sign in to Windows")
     auto.add_argument("mode", choices=["on", "off"])
     args = parser.parse_args(argv)
@@ -33,6 +36,8 @@ def main(argv: list[str] | None = None) -> int:
         return _report(args.db, args.date, args.wait)
     if args.command == "autostart":
         return _autostart(args.mode == "on")
+    if args.command == "window":
+        return _window(args.db)
     return _run(args.db)
 
 
@@ -67,6 +72,25 @@ def _run(db: Path) -> int:
         logging.exception("The tracker stopped with an error")
         raise
     return 0
+
+
+def _window(db: Path) -> int:
+    if sys.platform != "win32":
+        print("The window is Windows only. `screentime report` works anywhere.", file=sys.stderr)
+        return 1
+    from .window import run_window
+
+    db.parent.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        filename=db.with_name("window.log"),
+        level=logging.WARNING,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    try:
+        return run_window(db)
+    except Exception:
+        logging.exception("The window stopped with an error")
+        raise
 
 
 def _report(db: Path, day: date, wait: bool) -> int:

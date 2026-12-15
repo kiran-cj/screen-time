@@ -111,7 +111,8 @@ def test_week_view_compares_with_last_week(store, ui):
               Span(at(monday, 9), at(monday, 12), "code.exe"))
     v = ui.week_view(monday, END, today=DAY)
     assert len(v.buckets) == 7 and v.buckets[0].active_ms == 3 * HOUR
-    assert v.compare_pct == 50
+    # 1.5 h a day so far against 2 h over the whole week before.
+    assert v.compare_pct == round((3 * HOUR / 2 - 2 * HOUR / 7) * 100 / (2 * HOUR / 7))
     assert v.per_day_ms == 3 * HOUR // 2  # Monday and Tuesday so far
     assert v.has_prev and not v.has_next
 
