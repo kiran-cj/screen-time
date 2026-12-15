@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "screentime"
-version = "0.1.0"
+dynamic = ["version"]
 description = "A lightweight, event-driven screen time tracker for Windows"
 readme = "README.md"
 license = { text = "MIT" }
@@ -16,6 +16,9 @@ dev = ["pytest>=8", "ruff"]
 
 [project.scripts]
 screentime = "screentime.__main__:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "screentime.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["screentime*"]
