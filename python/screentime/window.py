@@ -294,6 +294,7 @@ class ScreenTimeWindow:
         self._apply_dpi(self._window_dpi())
         self._apply_caption(self.view.theme)
 
+        self._fill_app_names()
         self.view.reload()
         user32.ShowWindow(self.hwnd, SW_SHOW)
         user32.UpdateWindow(self.hwnd)
@@ -306,6 +307,16 @@ class ScreenTimeWindow:
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
         self._close()
+
+    def _fill_app_names(self) -> None:
+        """Read names for apps the tracker saw before it recorded them (older history)."""
+        from .appnames_win import friendly_name
+
+        try:
+            for exe, path in self.data.apps_needing_names():
+                self.data.set_auto_name(exe, friendly_name(exe, path) or "")
+        except Exception:
+            log.exception("Could not fill in app names")
 
     def _close(self) -> None:
         if self.surface:

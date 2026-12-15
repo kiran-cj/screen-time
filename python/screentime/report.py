@@ -11,6 +11,8 @@ import sqlite3
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 
+from . import appnames
+
 UNCATEGORISED = "Uncategorised"
 
 
@@ -57,10 +59,8 @@ def build_report(conn: sqlite3.Connection, day: date) -> DailyReport:
     ))
     rows += _open_span_rows(conn)
 
-    categories = {
-        exe: (name, cat)
-        for exe, name, cat in conn.execute("SELECT exe, display_name, category FROM categories")
-    }
+    categories = dict(conn.execute("SELECT exe, category FROM categories"))
+    names = appnames.names(conn)
     report = DailyReport(day)
     per_app: dict[str, int] = {}
     for s, e, exe, span_type, via in rows:
@@ -76,8 +76,7 @@ def build_report(conn: sqlite3.Connection, day: date) -> DailyReport:
         per_app[exe] = per_app.get(exe, 0) + ms
 
     for exe, ms in per_app.items():
-        name, cat = categories.get(exe, (exe, UNCATEGORISED))
-        report.apps.append(AppUsage(exe, name, cat, ms))
+        report.apps.append(AppUsage(exe, names.get(exe, exe), categories.get(exe, UNCATEGORISED), ms))
     report.apps.sort(key=lambda a: -a.ms)
     return report
 

@@ -244,6 +244,7 @@ class WindowsHost:
         self._winevent = WINEVENTPROC(self._on_win_event)
         self._hook = None
         self._handlers: dict[int, callable] = {}
+        self._named: set[str] = set()
 
     # --------------------------------------------------------------- lifecycle
 
@@ -317,8 +318,14 @@ class WindowsHost:
         return 0
 
     def _note_path(self, exe: str | None) -> None:
-        if exe and exe in EXE_PATHS:
-            self.app.storage.note_app_path(exe, EXE_PATHS[exe])
+        """Record an exe's path (for its icon) and its own name, once per exe per run."""
+        if not exe or exe not in EXE_PATHS or exe in self._named:
+            return
+        self._named.add(exe)
+        from .appnames_win import friendly_name
+
+        path = EXE_PATHS[exe]
+        self.app.storage.note_app_path(exe, path, friendly_name(exe, path) or "")
 
     def toggle_pause(self) -> None:
         now = now_ms()

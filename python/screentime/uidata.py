@@ -20,6 +20,8 @@ from bisect import bisect_right
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 
+from . import appnames
+
 MIN_MS = 60_000
 HOUR_MS = 60 * MIN_MS
 AVERAGE_MIN_DAYS = 7
@@ -255,6 +257,27 @@ class UiData:
             (exe, exe, category),
         )
 
+    def rename_app(self, exe: str, name: str) -> str:
+        """Show ``exe`` as ``name`` everywhere; an empty name goes back to the automatic one.
+        Returns the name now shown."""
+        name = " ".join(name.split())[: appnames.MAX_NAME]
+        self.conn.execute(
+            "INSERT INTO app_names (exe, custom_name) VALUES (?, ?) "
+            "ON CONFLICT(exe) DO UPDATE SET custom_name = excluded.custom_name",
+            (exe, name or None))
+        return appnames.display_name(self.conn, exe)
+
+    def apps_needing_names(self) -> list[tuple[str, str]]:
+        """(exe, path) of apps with a known path but no automatic name read yet."""
+        return list(self.conn.execute(
+            "SELECT p.exe, p.path FROM app_paths p LEFT JOIN app_names n ON n.exe = p.exe "
+            "WHERE n.auto_name IS NULL"))
+
+    def set_auto_name(self, exe: str, name: str) -> None:
+        self.conn.execute(
+            "INSERT INTO app_names (exe, auto_name) VALUES (?, ?) "
+            "ON CONFLICT(exe) DO UPDATE SET auto_name = excluded.auto_name", (exe, name))
+
     def app_path(self, exe: str) -> str | None:
         row = self.conn.execute("SELECT path FROM app_paths WHERE exe = ?", (exe,)).fetchone()
         return row[0] if row else None
@@ -351,10 +374,9 @@ class UiData:
         return buckets, apps
 
     def _app_categories(self) -> tuple[dict[str, str], dict[str, str]]:
-        names, cats = {}, {}
+        names, cats = appnames.names(self.conn), {}
         known = {c.name for c in self.categories()}
-        for exe, name, cat in self.conn.execute("SELECT exe, display_name, category FROM categories"):
-            names[exe] = name
+        for exe, cat in self.conn.execute("SELECT exe, category FROM categories"):
             if cat in known:
                 cats[exe] = cat
         return names, cats

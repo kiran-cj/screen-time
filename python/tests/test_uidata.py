@@ -169,7 +169,7 @@ def test_schema_v1_database_is_upgraded(tmp_path):
     conn.commit()
     conn.close()
     s = Storage(path)
-    assert s.get_meta("schema_version") == "2"
+    assert s.get_meta("schema_version") == "3"
     s.close()
 
 

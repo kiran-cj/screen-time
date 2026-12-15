@@ -158,3 +158,19 @@ def test_window_opens_handles_input_and_closes(tmp_path, caplog):
     assert w.view.page == "settings" and w.view.kind == "week"
     errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert not errors, errors[0].getMessage() + "\n" + (errors[0].exc_text or "")
+
+
+def test_friendly_names_from_real_exes():
+    import os
+    import sys
+
+    from screentime.appnames_win import friendly_name, package_name, version_strings
+
+    description, product = version_strings(sys.executable)
+    assert description or product
+    assert friendly_name("python.exe", sys.executable)
+    notepad = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "notepad.exe")
+    if os.path.exists(notepad):
+        assert friendly_name("notepad.exe", notepad)
+    assert package_name(r"C:\Program Files\App\app.exe") is None
+    assert friendly_name("missing.exe", r"C:\nowhere\missing.exe") is None

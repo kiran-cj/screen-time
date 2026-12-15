@@ -39,6 +39,7 @@ INSERT OR IGNORE INTO categories (exe, display_name, category) VALUES
     ('slack.exe',               'Slack',                'Social'),
     ('discord.exe',             'Discord',              'Social'),
     ('whatsapp.exe',            'WhatsApp',             'Social'),
+    ('whatsapp.root.exe',       'WhatsApp',             'Social'),
     ('telegram.exe',            'Telegram',             'Social'),
     ('zoom.exe',                'Zoom',                 'Social'),
     -- Entertainment
