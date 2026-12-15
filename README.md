@@ -50,6 +50,21 @@ bench/                    how resource use is measured, and the results
 - [ ] Watching rule and background audio
 - [ ] C/C++ port and comparison
 
+## Releases
+
+Merging a PR with one of these labels publishes a GitHub Release; merges without one don't.
+
+| Label | Version change |
+|---|---|
+| `release:patch` | 0.1.0 → 0.1.1 (fixes) |
+| `release:minor` | 0.1.0 → 0.2.0 (new features) |
+| `release:major` | 0.1.0 → 1.0.0 (breaking changes) |
+
+The release workflow reruns the tests on Windows, tags `vX.Y.Z`, writes the notes from the PRs
+merged since the last release, and attaches `screen-time-vX.Y.Z.zip` with the version stamped in.
+For work pushed straight to `main`, run the **release** workflow by hand from the Actions tab.
+Tags are the source of truth for versions; the first release uses `__version__` (0.1.0).
+
 ## Status
 
 Early development. Windows 10/11 only.

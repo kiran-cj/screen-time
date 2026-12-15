@@ -1,0 +1,11 @@
+# Groups the auto-generated release notes by PR label.
+changelog:
+  exclude:
+    labels: [skip-changelog]
+  categories:
+    - title: New
+      labels: [enhancement, release:minor, release:major]
+    - title: Fixes
+      labels: [bug]
+    - title: Other changes
+      labels: ["*"]
