@@ -9,14 +9,11 @@ the always-on tracker small (spec: the report runs separately).
 from __future__ import annotations
 
 import ctypes
-import os
 import subprocess
-import sys
 from ctypes import wintypes
-from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import autostart
+from . import autostart, launch
 from .app import now_ms
 from .platform_win import WM_APP, user32
 
@@ -161,30 +158,21 @@ class TrayIcon:
         elif cmd == CMD_QUIT:
             self.host.quit()
 
-    def _launch(self, python: Path, args: list[str], flags: int = 0) -> None:
-        package_root = str(Path(__file__).resolve().parents[1])
-        env = dict(os.environ)
-        env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, env.get("PYTHONPATH")]))
-        subprocess.Popen([str(python), "-m", "screentime", *args], creationflags=flags, env=env)
+    def _launch(self, cmd: list[str], flags: int = 0) -> None:
+        subprocess.Popen(cmd, creationflags=flags, env=launch.child_env())
 
     def open_window(self) -> None:
         """Commit what is buffered, then open the window in its own process (no console).
         A window that is already open comes to the front instead."""
         self.host.app.flush(now_ms())
-        python = Path(sys.executable)
-        pythonw = python.with_name("pythonw.exe")
-        if pythonw.exists():
-            python = pythonw
-        self._launch(python, ["--db", str(self.host.app.storage.path), "window"])
+        db = str(self.host.app.storage.path)
+        self._launch(launch.self_command(["--db", db, "window"]))
 
     def open_report(self) -> None:
         """Commit what is buffered, then show the report in its own console window."""
         self.host.app.flush(now_ms())
-        python = Path(sys.executable)
-        if python.name.lower() == "pythonw.exe":  # pythonw has no console to print to
-            python = python.with_name("python.exe")
         db = str(self.host.app.storage.path)
-        self._launch(python, ["report", "--wait", "--db", db], CREATE_NEW_CONSOLE)
+        self._launch(launch.self_command(["report", "--wait", "--db", db], console=True), CREATE_NEW_CONSOLE)
 
 
 def _tray_icon() -> int:
