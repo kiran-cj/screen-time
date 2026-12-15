@@ -61,6 +61,7 @@ TME_LEAVE = 0x2
 MONITOR_DEFAULTTONULL = 0
 SWP_NOZORDER, SWP_NOACTIVATE = 0x0004, 0x0010
 ERROR_ALREADY_EXISTS = 183
+ERROR_CLASS_ALREADY_EXISTS = 1410
 DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR = 20, 35, 36
 ICON_SMALL, ICON_BIG, WM_SETICON = 0, 1, 0x0080
 
@@ -279,7 +280,9 @@ class ScreenTimeWindow:
         wc.hCursor = self._cursor
         wc.lpszClassName = CLASS_NAME
         if not user32.RegisterClassW(ctypes.byref(wc)):
-            raise ctypes.WinError(ctypes.get_last_error())
+            err = ctypes.get_last_error()
+            if err != ERROR_CLASS_ALREADY_EXISTS:
+                raise ctypes.WinError(err)
 
         x, y = self._saved_position()
         self.hwnd = user32.CreateWindowExW(0, CLASS_NAME, "Screen Time", STYLE, x, y, 400, 560,
@@ -527,25 +530,31 @@ def run_window(db_path: Path) -> int:
     return 0
 
 
-def render_png(db_path: Path, out: Path, scale: float = 1.0, setup=None) -> None:
-    """Paint the view offscreen with the real GDI+ drawing and save it (tests, screenshots)."""
+def render_png(db_path: Path, out: Path, scale: float = 1.0, setup=None, today=None) -> None:
+    """Paint the view offscreen with the real GDI+ drawing and save it (tests, screenshots).
+
+    ``setup(view)`` runs after a first paint, so it can find controls in ``view._hits``."""
     gfx_win.startup()
     storage = Storage(db_path)
     try:
         from .demo import FakeHost
 
         data = UiData(storage.conn)
-        view = ScreenTimeView(data, FakeHost(datetime.now()))
+        clock = [0.0]
+        view = ScreenTimeView(data, FakeHost(datetime.now()), clock=lambda: clock[0],
+                              today=(lambda: today) if today else None, seed=1)
+        view.clock_ref = clock
         view.reload()
-        if setup:
-            setup(view)
         fonts = gfx_win.Fonts(scale)
         surface = gfx_win.Surface(round(CW * scale), round(CH * scale))
-        canvas = gfx_win.GdipCanvas(surface.dc, fonts, AppIcons(data))
-        try:
-            view.paint(canvas)
-        finally:
-            canvas.close()
+        for final in (False, True):
+            if final and setup:
+                setup(view)
+            canvas = gfx_win.GdipCanvas(surface.dc, fonts, AppIcons(data))
+            try:
+                view.paint(canvas)
+            finally:
+                canvas.close()
         surface.save_png(str(out))
         surface.close()
         fonts.close()

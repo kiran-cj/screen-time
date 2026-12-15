@@ -238,7 +238,12 @@ class ScreenTimeView:
         if self._disco_t0 is not None and now - self._disco_t0 > DISCO_MS:
             self._disco_t0 = None
             self._start_cat_anim()
-        self.host.invalidate()
+        hint_el = now - self._hint_t0 if self._hint_t0 is not None else -1
+        holding = (HINT_IN_MS + 20 < hint_el < HINT_IN_MS + HINT_HOLD_MS
+                   and not (self._bar_anim.running(now) or self._cat_anim.running(now)
+                            or self._seg_anim.running(now) or self._disco_t0 is not None))
+        if not holding:  # nothing moves while the hint just sits there, so skip those repaints
+            self.host.invalidate()
         return self.animating()
 
     def _start_cat_anim(self) -> None:
