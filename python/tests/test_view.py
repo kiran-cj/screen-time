@@ -276,6 +276,67 @@ def test_settings_page(env):
     assert view.page == "main"
 
 
+RELEASE = {"version": "9.9.9", "published": "2026-12-15", "page": "https://github.com/r/tag/v9.9.9",
+           "notes": ["Apps show their real names.", "Rename any app from its menu."],
+           "exe_url": "https://x/exe", "exe_size": 10_200_000, "sha256": ""}
+
+
+def test_updates_section_follows_the_tracker(env):
+    from screentime import __version__
+    from screentime.updates import UpdateState
+
+    view, host, clock = env
+    click(view, ("settings",))
+    texts = paint(view)
+    assert f"Version {__version__}" in texts and "Last checked: never" in texts
+    click(view, ("upd-check",))
+    assert host.update_requests == ["check"] and "Checking…" in paint(view)
+    view.update_changed(UpdateState(status="available", latest=RELEASE, checked_ms=1))
+    texts = paint(view)
+    assert "9.9.9 is out (15 Dec) · 10.2 MB" in texts and "What's new" in texts and "Install" in texts
+    view.update_changed(UpdateState(status="downloading", latest=RELEASE, done=4_300_000, total=10_200_000))
+    assert "4.3 of 10.2 MB" in paint(view)
+    click(view, ("upd-cancel",))
+    view.update_changed(UpdateState(status="ready", latest=RELEASE))
+    assert "9.9.9 is downloaded · Screen Time will restart" in paint(view)
+    click(view, ("upd-install",))
+    assert host.update_requests == ["check", "cancel", "install"]
+    view.update_changed(UpdateState(status="error", error="Couldn't reach GitHub · no internet?"))
+    assert "Try again" in paint(view)
+    host.running = False
+    assert "Start Screen Time to check for updates" in paint(view)
+
+
+def test_update_automatically_switch(env):
+    view, host, _ = env
+    click(view, ("settings",))
+    click(view, ("auto-update",))
+    assert view.data.get_setting("auto_update") == "1" and host.update_requests == ["settings"]
+    click(view, ("auto-update",))
+    assert view.data.get_setting("auto_update") == "0"
+
+
+def test_whats_new_page_and_settings_dot(env):
+    from screentime.updates import UpdateState
+
+    view, host, _ = env
+    assert "Settings" in paint(view) and not view.update_dot()
+    view.update_changed(UpdateState(status="available", latest=RELEASE))
+    assert view.update_dot()
+    click(view, ("settings",))
+    click(view, ("upd-notes",))
+    texts = paint(view)
+    assert view.page == "whatsnew" and "VERSION 9.9.9" in texts and "Apps show their real names." in texts
+    assert "Install 9.9.9" in texts
+    click(view, ("upd-page",))
+    assert host.opened == ["https://github.com/r/tag/v9.9.9"]
+    view.key("esc")
+    assert view.page == "settings"
+    host.installable = False  # running from source: GitHub instead of Install
+    texts = paint(view)
+    assert "Open on GitHub" in texts and "Install" not in texts
+
+
 def test_status_line(env):
     view, host, _ = env
     view.updated_at = NOW

@@ -21,7 +21,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="screentime", description="Lightweight screen time tracker")
     parser.add_argument("--db", type=Path, default=default_db_path(), help="database file")
     sub = parser.add_subparsers(dest="command")
-    sub.add_parser("run", help="run the tracker (default)")
+    run = sub.add_parser("run", help="run the tracker (default)")
+    run.add_argument("--db", type=Path, default=argparse.SUPPRESS, help="database file")
+    run.add_argument("--after-update", action="store_true", help=argparse.SUPPRESS)
+    run.add_argument("--open-window", action="store_true", help=argparse.SUPPRESS)
     rep = sub.add_parser("report", help="print a day's report")
     rep.add_argument("--date", type=date.fromisoformat, default=date.today(), help="YYYY-MM-DD")
     rep.add_argument("--db", type=Path, default=argparse.SUPPRESS, help="database file")
@@ -40,7 +43,7 @@ def main(argv: list[str] | None = None) -> int:
         return _autostart(args.mode == "on")
     if args.command == "window":
         return _window(args.db)
-    return _run(args.db)
+    return _run(args.db, getattr(args, "after_update", False), getattr(args, "open_window", False))
 
 
 def _ensure_console() -> None:
@@ -54,7 +57,7 @@ def _ensure_console() -> None:
     sys.stdin = open("CONIN$", encoding="utf-8", errors="replace")
 
 
-def _run(db: Path) -> int:
+def _run(db: Path, after_update: bool = False, open_window: bool = False) -> int:
     if sys.platform != "win32":
         print("The tracker runs on Windows only. `screentime report` works anywhere.", file=sys.stderr)
         return 1
@@ -68,9 +71,11 @@ def _run(db: Path) -> int:
         level=logging.WARNING,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    if not acquire_single_instance():
+    # Started by an update: the old tracker is still closing, so wait for it.
+    if not acquire_single_instance(wait_s=30 if after_update else 0):
         print("Screen Time is already running.", file=sys.stderr)
         return 1
+    _clean_up_update()
     try:
         from . import autostart
 
@@ -79,12 +84,36 @@ def _run(db: Path) -> int:
     except OSError:
         logging.exception("Could not check the Start with Windows entry")
     try:
-        WindowsHost(App(Storage(db))).run()
+        WindowsHost(App(Storage(db)), open_window=open_window).run()
     except Exception:
         # Under pythonw there is no console, so without this a crash at sign-in leaves no trace.
         logging.exception("The tracker stopped with an error")
         raise
     return 0
+
+
+def _clean_up_update() -> None:
+    """Delete the exe an update replaced. It may take a moment to be released after its process
+    exits, so this retries on a short-lived thread."""
+    from . import launch
+
+    if not launch.is_frozen():
+        return
+    import threading
+    import time
+
+    from .updates import clean_up
+
+    exe = Path(sys.executable)
+
+    def work() -> None:
+        for _ in range(20):
+            if clean_up(exe):
+                return
+            time.sleep(1)
+        logging.warning("Could not remove the previous version beside %s", exe)
+
+    threading.Thread(target=work, name="screentime-cleanup", daemon=True).start()
 
 
 def _window(db: Path) -> int:

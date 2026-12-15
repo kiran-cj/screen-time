@@ -45,3 +45,34 @@ def test_stamp_rewrites_the_version(tmp_path):
     release.stamp("2.3.4", tmp_path)
     assert '__version__ = "2.3.4"' in init.read_text(encoding="utf-8")
     assert release.current_version(tmp_path) == "2.3.4"
+
+
+PR_BODY = """<!-- claude-projects-attribution: {} -->
+## What's new
+
+<!-- 1 to 3 short bullets for people who use the app -->
+
+- Check for updates from Settings.
+* Turn on Update automatically to stay current.
+
+## Details
+
+- Not for users.
+"""
+
+
+def test_whats_new_from_a_pr_body():
+    assert release.whats_new_from_pr(PR_BODY) == [
+        "Check for updates from Settings.", "Turn on Update automatically to stay current."]
+    assert release.whats_new_from_pr("## Details\n- nope") == []
+    assert release.whats_new_from_pr("## What's new\n\n-\n") == []  # the template left empty
+
+
+def test_whats_new_block_round_trips_through_the_app():
+    from screentime.updates import whats_new
+
+    items = release.whats_new_from_input("Faster window; - Fixed a crash ;")
+    assert items == ["Faster window", "Fixed a crash"]
+    block = release.whats_new_block(items)
+    assert whats_new(block + "## What's Changed\n* Something by @a in https://x/1") == items
+    assert release.whats_new_block([]) == ""

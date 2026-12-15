@@ -7,7 +7,8 @@ nothing happens the thread sits inside ``GetMessageW`` and uses no CPU. Signals:
 * ``WTSRegisterSessionNotification``: lock and unlock.
 * ``WM_POWERBROADCAST``: suspend and resume.
 * ``WM_QUERYENDSESSION`` / ``WM_ENDSESSION``: log off and shut down.
-* A coalescable timer: the idle check (30 s while ACTIVE or IDLE, 5 min otherwise).
+* A coalescable timer: the idle check (30 s while ACTIVE or IDLE, 5 min otherwise), which also
+  runs the daily update check (see updates.py).
 
 The window is top level but never shown, because message-only windows do not receive the
 broadcast power and end-session messages.
@@ -20,9 +21,14 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import subprocess
+import sys
+import time
 from ctypes import wintypes
+from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import launch, updates
 from .app import App, now_ms
 
 if TYPE_CHECKING:
@@ -71,6 +77,14 @@ FLUSH_MESSAGE = "ScreenTime.Flush"
 """Registered message the window sends so the tracker writes what it has buffered."""
 PAUSE_MESSAGE = "ScreenTime.TogglePause"
 """Registered message the window's Pause switch sends."""
+UPDATE_MESSAGE = "ScreenTime.Update"
+"""Registered message for updates. wParam: one of the UPDATE_* requests below."""
+UPDATE_CHANGED, UPDATE_CHECK, UPDATE_INSTALL, UPDATE_CANCEL, UPDATE_SETTINGS = 0, 1, 2, 3, 4
+"""CHANGED is the tracker's own worker thread saying update.json changed; SETTINGS is the window
+saying "Update automatically" was switched."""
+UPDATE_REQUESTS = {"check": UPDATE_CHECK, "install": UPDATE_INSTALL, "cancel": UPDATE_CANCEL,
+                   "settings": UPDATE_SETTINGS}
+WINDOW_CLASS = "ScreenTimeWindowUI"
 
 IDLE_TIMER_ID = 1
 TIMER_TOLERANCE_MS = 5_000  # lets Windows batch our wake-up with others
@@ -128,6 +142,7 @@ def _declare() -> None:
         (kernel32.QueryFullProcessImageNameW, [H, D, wintypes.LPWSTR, ctypes.POINTER(D)], B),
         (kernel32.CreateMutexW, [wintypes.LPVOID, B, wintypes.LPCWSTR], H),
         (user32.RegisterWindowMessageW, [wintypes.LPCWSTR], U),
+        (user32.FindWindowW, [wintypes.LPCWSTR, wintypes.LPCWSTR], wintypes.HWND),
         (wtsapi32.WTSRegisterSessionNotification, [wintypes.HWND, D], B),
         (wtsapi32.WTSUnRegisterSessionNotification, [wintypes.HWND], B),
     ]
@@ -219,10 +234,21 @@ def session_locked() -> bool:
     return False
 
 
-def acquire_single_instance(name: str = "Local\\ScreenTimeTracker") -> bool:
-    """Hold a named mutex for the life of the process; False if another tracker has it."""
-    handle = kernel32.CreateMutexW(None, False, name)
-    return bool(handle) and ctypes.get_last_error() != ERROR_ALREADY_EXISTS
+def acquire_single_instance(name: str = "Local\\ScreenTimeTracker", wait_s: float = 0) -> bool:
+    """Hold a named mutex for the life of the process; False if another tracker has it.
+
+    ``wait_s``: keep trying this long, for a tracker started by an update while the old one exits.
+    """
+    deadline = time.monotonic() + wait_s
+    while True:
+        handle = kernel32.CreateMutexW(None, False, name)
+        if handle and ctypes.get_last_error() != ERROR_ALREADY_EXISTS:
+            return True
+        if handle:
+            kernel32.CloseHandle(handle)  # or our own handle keeps the mutex alive
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
 
 
 # ---------------------------------------------------------------------------- host
@@ -232,8 +258,11 @@ class WindowsHost:
 
     CLASS_NAME = "ScreenTimeTrackerWindow"
 
-    def __init__(self, app: App) -> None:
+    def __init__(self, app: App, open_window: bool = False) -> None:
         self.app = app
+        self._open_window = open_window
+        self.updater: updates.Updater | None = None
+        self._update_msg = 0
         self.hwnd: int | None = None
         self.tray: TrayIcon | None = None
         self._locked = False
@@ -275,12 +304,21 @@ class WindowsHost:
 
         self.register_message(user32.RegisterWindowMessageW(FLUSH_MESSAGE), self._on_flush_request)
         self.register_message(user32.RegisterWindowMessageW(PAUSE_MESSAGE), self._on_pause_request)
+        self._update_msg = user32.RegisterWindowMessageW(UPDATE_MESSAGE)
+        self.register_message(self._update_msg, self._on_update_message)
+        exe = Path(sys.executable) if launch.is_frozen() else None
+        hwnd = self.hwnd
+        self.updater = updates.Updater(
+            updates.state_path(self.app.storage.path), exe,
+            notify=lambda: user32.PostMessageW(hwnd, self._update_msg, UPDATE_CHANGED, 0))
 
         self._locked = session_locked()
         exe = foreground_exe()
         self.app.start(now_ms(), exe, self._locked)
         self._note_path(exe)
         self._update_timer()
+        if self._open_window and self.tray:
+            self.tray.open_window()
 
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -316,6 +354,74 @@ class WindowsHost:
         if self.tray:
             self.tray.update_tip()
         return 0
+
+    # ----------------------------------------------------------------- updates
+
+    def _auto_update(self) -> bool:
+        return self.app.storage.get_meta("auto_update") == "1"
+
+    def _user_idle(self, now: int) -> bool:
+        return now - last_input_utc(now) >= self.app.settings.idle_threshold_ms
+
+    def _on_update_message(self, wparam, lparam) -> int:
+        u = self.updater
+        if u is None:
+            return 0
+        if wparam == UPDATE_CHECK:
+            u.check()
+        elif wparam == UPDATE_INSTALL:
+            u.install()
+        elif wparam == UPDATE_CANCEL:
+            u.cancel()
+        elif wparam == UPDATE_SETTINGS:
+            u.tick(now_ms(), self._auto_update())
+        self._maybe_install(now_ms())
+        return 0
+
+    def _update_tick(self, now: int) -> None:
+        if self.updater is None:
+            return
+        self.updater.tick(now, self._auto_update())
+        self._maybe_install(now)
+
+    def _maybe_install(self, now: int) -> None:
+        """Restart into a downloaded update: at once after "Install", or once the user is idle
+        when it came from "Update automatically"."""
+        u = self.updater
+        if u is None or u.state.status != updates.READY or not u.can_install:
+            return
+        if u.install_when_ready or (self._auto_update() and self._user_idle(now)):
+            self._restart_into_update()
+
+    def _restart_into_update(self) -> None:
+        u = self.updater
+        exe = u.exe
+        u.mark_installing()
+        window = user32.FindWindowW(WINDOW_CLASS, None)
+        try:
+            updates.swap(exe)
+        except OSError:
+            log.exception("Could not swap in the update")
+            u.install_failed("Couldn't replace ScreenTime.exe")
+            return
+        args = ["--db", str(self.app.storage.path), "run", "--after-update"]
+        if window:
+            args.append("--open-window")
+        try:
+            # The new tracker waits for this one to exit (single-instance mutex).
+            subprocess.Popen([str(exe), *args], env=launch.child_env())
+        except OSError:
+            log.exception("Could not start the updated exe")
+            try:
+                os.replace(exe, updates.new_path(exe))
+                os.replace(updates.old_path(exe), exe)
+            except OSError:
+                log.exception("Could not put the old exe back")
+            u.install_failed("Couldn't start the new version")
+            return
+        if window:
+            user32.PostMessageW(window, WM_CLOSE, 0, 0)
+        self.quit()
 
     def _note_path(self, exe: str | None) -> None:
         """Record an exe's path (for its icon) and its own name, once per exe per run."""
@@ -367,6 +473,7 @@ class WindowsHost:
             else:
                 self.app.flush(now)
             self._update_timer()
+            self._update_tick(now)
             return 0
         if msg == WM_WTSSESSION_CHANGE:
             if wparam == WTS_SESSION_LOCK:

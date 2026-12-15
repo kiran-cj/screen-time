@@ -67,6 +67,12 @@ class FakeHost:
         self.invalidated = 0
         self.cursor = "arrow"
         self.pause_requests = 0
+        from .updates import UpdateState
+
+        self.update = UpdateState()
+        self.update_requests: list[str] = []
+        self.installable = True
+        self.opened: list[str] = []
 
     def now_ms(self) -> int:
         return _ms(self.now)
@@ -94,6 +100,18 @@ class FakeHost:
 
     def set_cursor(self, name: str) -> None:
         self.cursor = name
+
+    def update_state(self):
+        return self.update
+
+    def update_request(self, what: str) -> None:
+        self.update_requests.append(what)
+
+    def can_install(self) -> bool:
+        return self.installable
+
+    def open_url(self, url: str) -> None:
+        self.opened.append(url)
 
 
 def demo_icons() -> dict:

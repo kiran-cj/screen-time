@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Protocol
 
+from . import __version__
+from . import updates as upd
 from .appnames import MAX_NAME
 from .gfx import Canvas, Font
 from .ui_logic import (
@@ -84,6 +86,11 @@ class Host(Protocol):
     def db_path(self) -> str: ...
     def theme_changed(self, theme: Theme) -> None: ...
     def set_cursor(self, name: str) -> None: ...
+    def update_state(self) -> upd.UpdateState: ...
+    def update_request(self, what: str) -> None:
+        """Ask the tracker to ``check``, ``install`` or ``cancel``, or say ``settings`` changed."""
+    def can_install(self) -> bool: ...
+    def open_url(self, url: str) -> None: ...
 
 
 @dataclass
@@ -130,6 +137,87 @@ class Drag:
     active: bool = False
 
 
+def ago(now_ms: int, then_ms: int) -> str:
+    mins = max(0, now_ms - then_ms) // 60_000
+    if mins < 1:
+        return "just now"
+    if mins < 60:
+        return f"{mins}m ago"
+    if mins < 24 * 60:
+        return f"{mins // 60}h ago"
+    return "on " + datetime.fromtimestamp(then_ms / 1000).strftime("%d %b").lstrip("0")
+
+
+def megabytes(n: int) -> str:
+    return f"{n / 1_000_000:.1f} MB"
+
+
+def long_date(iso: str) -> str:
+    try:
+        return date.fromisoformat(iso).strftime("%d %b %Y").lstrip("0")
+    except ValueError:
+        return ""
+
+
+def wrap(c: Canvas, text: str, font: Font, width: float) -> list[str]:
+    lines, cur = [], ""
+    for word in text.split():
+        trial = f"{cur} {word}".strip()
+        if cur and c.measure(trial, font) > width:
+            lines.append(cur)
+            cur = word
+        else:
+            cur = trial
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+@dataclass
+class UpdateRow:
+    """What the Updates row shows for a given state."""
+    buttons: list[tuple[str, str]]
+    """(label, action) from right to left; action is a click key."""
+    sub: str
+    busy_text: str = ""
+    error: bool = False
+    progress: tuple[int, int] | None = None
+
+
+def update_row(state: upd.UpdateState, tracker: bool, can_install: bool, now_ms: int,
+               pending: str | None = None) -> UpdateRow:
+    status = pending or state.status
+    rel = state.release
+    if not tracker:
+        return UpdateRow([], "Start Screen Time to check for updates")
+    if status == upd.CHECKING:
+        return UpdateRow([], "Asking GitHub for the latest release", busy_text="Checking…")
+    if status == upd.INSTALLING:
+        return UpdateRow([], f"Installing {rel.version if rel else 'the update'}", busy_text="Restarting…")
+    if status == upd.DOWNLOADING and rel:
+        total = state.total or rel.exe_size
+        return UpdateRow([("Cancel", "upd-cancel")], "", progress=(state.done, total))
+    if status == upd.READY and rel:
+        sub = f"{rel.version} is downloaded · Screen Time will restart"
+        return UpdateRow([("Install now", "upd-install")], sub)
+    if status == upd.AVAILABLE and rel:
+        out = f"{rel.version} is out"
+        if rel.published:
+            out += f" ({long_date(rel.published)[:-5]})"
+        if can_install and rel.exe_size:
+            out += f" · {megabytes(rel.exe_size)}"
+        action = ("Install", "upd-install") if can_install else ("Open on GitHub", "upd-page")
+        return UpdateRow([action, ("What's new", "upd-notes")], out)
+    if status == upd.ERROR:
+        retry = "upd-install" if rel and can_install else "upd-check"
+        return UpdateRow([("Try again", retry)], state.error or "Something went wrong", error=True)
+    if status == upd.UP_TO_DATE and state.checked_ms:
+        sub = f"You're up to date · checked {ago(now_ms, state.checked_ms)}"
+        return UpdateRow([("Check for updates", "upd-check")], sub)
+    last = f"Last checked {ago(now_ms, state.checked_ms)}" if state.checked_ms else "Last checked: never"
+    return UpdateRow([("Check for updates", "upd-check")], last)
+
+
 class ScreenTimeView:
     def __init__(self, data: UiData, host: Host, clock=None, today=None, seed: int | None = None) -> None:
         self.data = data
@@ -174,6 +262,9 @@ class ScreenTimeView:
         self._disco_t0: float | None = None
         self._disco_seed = self.rng.randrange(1 << 30)
         self.rows_fit = 6
+        self.update = host.update_state()
+        self._upd_pending: tuple[str, float] | None = None
+        """A status shown at once after a click, until the tracker's answer arrives."""
 
     # ================================================================= data
 
@@ -209,6 +300,20 @@ class ScreenTimeView:
         c = {cat.name: self.theme.cat(cat.color) for cat in self.cats}
         c[IDLE_NAME] = self.theme.idle
         return c
+
+    def update_changed(self, state: upd.UpdateState) -> None:
+        """The window saw update.json change."""
+        self.update = state
+        self._upd_pending = None
+        self.host.invalidate()
+
+    def update_dot(self) -> bool:
+        return self.update.status in (upd.AVAILABLE, upd.DOWNLOADING, upd.READY)
+
+    def _pending_status(self) -> str | None:
+        if self._upd_pending and self.clock() - self._upd_pending[1] < 5000:
+            return self._upd_pending[0]
+        return None
 
     def set_idle(self, idle: bool) -> None:
         if idle != self.idle:
@@ -278,6 +383,9 @@ class ScreenTimeView:
             self.reload()
         if self.page == "settings":
             self._paint_settings(c)
+            return
+        if self.page == "whatsnew":
+            self._paint_whats_new(c)
             return
         self._paint_header(c)
         self._paint_chart(c)
@@ -651,12 +759,15 @@ class ScreenTimeView:
             square = PALETTE[int((now - self._disco_t0) / DISCO_FRAME_MS) % len(PALETTE)]
         c.rect(PAD, y + 9, 6, 6, square, radius=2)
         c.text(PAD + 12, y, 220, FOOT_H, text, F_UI, t.t3)
-        w = c.measure("Settings", F_UI) + 30
+        dot = self.update_dot()
+        w = c.measure("Settings", F_UI) + 30 + (8 if dot else 0)
         bx = RIGHT - w + 4
         if offset < 1:
             self._button(c, ("settings",), bx, y + 3, w, 18)
         self._gear(c, bx + 11, y + 12, t.acc)
         c.text(bx + 20, y, w - 20, FOOT_H, "Settings", F_UI, t.acc)
+        if dot:  # an update is waiting: a small dot after the label
+            c.circle(bx + 20 + c.measure("Settings", F_UI) + 5, y + 12, 2.5, t.red)
         if offset > 0:
             c.text(PAD, y + FOOT_H, CW - 2 * PAD, FOOT_H, HINT_TEXT, F_UI, t.t2)
         c.pop_clip()
@@ -835,8 +946,79 @@ class ScreenTimeView:
                 c.line(PAD, y + 30.5, RIGHT, y + 30.5, t.line, 1)
             y += 30
 
+        self._paint_updates(c, y + 16)
         c.line(PAD, CH - 30.5, RIGHT, CH - 30.5, t.line, 1)
         c.text(PAD, CH - 28, CW - 2 * PAD, 20, f"Data: {self.host.db_path()}", F_SMALL, t.t3)
+
+    def _paint_updates(self, c: Canvas, y: float) -> None:
+        t = self.theme
+        c.text(PAD, y, 200, 12, "UPDATES", F_HEAD, t.t3)
+        y += 14
+        row = update_row(self.update, self.host.tracker_running(), self.host.can_install(),
+                         self.host.now_ms(), self._pending_status())
+        c.text(PAD, y, 200, 30, f"Version {__version__}", F_UI, t.t1)
+        right = RIGHT + 4
+        for i, (label, action) in enumerate(row.buttons):
+            bw = c.measure(label, F_UI) + 16
+            x = right - bw
+            self._button(c, (action,), x, y + 6, bw, 18)
+            c.text(x, y, bw, 30, label, F_UI, t.acc if i == 0 else t.t2, "c")
+            right = x - 2
+        if row.busy_text:
+            c.text(RIGHT - 160, y, 160, 30, row.busy_text, F_UI, t.t3, "r")
+        if row.progress is not None:
+            done, total = row.progress
+            frac = min(1.0, done / total) if total else 0.0
+            c.rect(PAD, y + 27, 220, 4, t.off, radius=2)
+            if frac > 0:
+                c.rect(PAD, y + 27, max(4.0, 220 * frac), 4, t.acc, radius=2)
+            label = f"{megabytes(done)[:-3]} of {megabytes(total)}" if total else megabytes(done)
+            c.text(PAD + 228, y + 22, 140, 14, label, F_SMALL, t.t3)
+        else:
+            c.text(PAD, y + 22, CW - 2 * PAD, 14, row.sub, F_SMALL, t.red if row.error else t.t3)
+        y += 42
+        c.line(PAD, y + 0.5, RIGHT, y + 0.5, t.line, 1)
+        running = self.host.tracker_running()
+        c.text(PAD, y, 220, 30, "Update automatically", F_UI, t.t1 if running else t.t3)
+        self._switch(c, ("auto-update",), y + 6, self.data.get_setting("auto_update") == "1", running)
+
+    def _paint_whats_new(self, c: Canvas) -> None:
+        t = self.theme
+        w = c.measure("‹ Back", F_UI) + 14
+        self._button(c, ("back-settings",), PAD - 4, 7, w, 20)
+        c.text(PAD - 4, 7, w, 20, "‹ Back", F_UI, t.acc, "c")
+        c.text(0, 7, CW, 20, "What's new", F_UI, t.t1, "c")
+        rel = self.update.release
+        if rel is None:
+            c.text(PAD, 40, CW - 2 * PAD, 20, "No new version right now.", F_UI, t.t3)
+            return
+        c.text(PAD, 40, 200, 12, f"VERSION {rel.version}", F_HEAD, t.t3)
+        if rel.published:
+            c.text(RIGHT - 160, 40, 160, 12, long_date(rel.published), F_SMALL, t.t3, "r")
+        y = 58.0
+        bottom = CH - 40
+        notes = rel.notes or ["No notes for this release."]
+        for item in notes:
+            lines = wrap(c, item, F_UI, CW - 2 * PAD - 16)
+            if y + 18 * len(lines) > bottom:
+                c.text(PAD + 14, y, 300, 18, "More on GitHub…", F_UI, t.t3)
+                break
+            if rel.notes:
+                c.circle(PAD + 4, y + 9, 2, t.acc)
+            for line in lines:
+                c.text(PAD + 14, y, CW - 2 * PAD - 14, 18, line, F_UI, t.t1 if rel.notes else t.t3)
+                y += 18
+            y += 4
+        c.line(PAD, CH - 34.5, RIGHT, CH - 34.5, t.line, 1)
+        gw = c.measure("Full notes on GitHub ↗", F_UI) + 12
+        self._button(c, ("upd-page",), PAD - 6, CH - 26, gw, 18)
+        c.text(PAD - 6, CH - 32, gw, 30, "Full notes on GitHub ↗", F_UI, t.t2, "c")
+        status = self._pending_status() or self.update.status
+        if self.host.can_install() and self.host.tracker_running() and status in (upd.AVAILABLE, upd.READY):
+            label = "Install now" if status == upd.READY else f"Install {rel.version}"
+            bw = c.measure(label, F_UI) + 16
+            self._button(c, ("upd-install",), RIGHT - bw + 4, CH - 26, bw, 18)
+            c.text(RIGHT - bw + 4, CH - 32, bw, 30, label, F_UI, t.acc, "c")
 
     def _theme_toggle(self, c: Canvas, y: float) -> None:
         t = self.theme
@@ -953,6 +1135,29 @@ class ScreenTimeView:
         elif kind == "back":
             self.page = "main"
             self._set_hover(None, None)
+        elif kind == "back-settings":
+            self.page = "settings"
+            self._set_hover(None, None)
+        elif kind in ("upd-check", "upd-install", "upd-cancel"):
+            what = kind.removeprefix("upd-")
+            if what == "check":
+                self._upd_pending = (upd.CHECKING, self.clock())
+            elif what == "install" and self.update.status != upd.READY:
+                self._upd_pending = (upd.DOWNLOADING, self.clock())
+            self.host.update_request(what)
+            if self.page == "whatsnew":
+                self.page = "settings"
+            self._set_hover(None, None)
+        elif kind == "upd-notes":
+            self.page = "whatsnew"
+            self._set_hover(None, None)
+        elif kind == "upd-page":
+            rel = self.update.release
+            self.host.open_url(rel.page if rel else upd.RELEASES_URL)
+        elif kind == "auto-update":
+            on = self.data.get_setting("auto_update") == "1"
+            self.data.set_setting("auto_update", "0" if on else "1")
+            self.host.update_request("settings")
         elif kind == "theme":
             self.set_theme(key[1])
         elif kind == "autostart":
@@ -1031,6 +1236,8 @@ class ScreenTimeView:
                 self.close_menu()
             elif self.page == "settings":
                 self.page = "main"
+            elif self.page == "whatsnew":
+                self.page = "settings"
             elif self.filter:
                 self.filter = None
             self.host.invalidate()
