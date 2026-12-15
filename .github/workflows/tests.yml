@@ -23,3 +23,12 @@ jobs:
       - run: pip install pytest ruff
       - run: ruff check .
       - run: python -m pytest -q
+        env:
+          SCREENTIME_RENDER_DIR: ${{ github.workspace }}/renders
+      - name: Upload window renders
+        if: always() && matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: window-renders-py${{ matrix.python }}
+          path: renders/
+          if-no-files-found: ignore

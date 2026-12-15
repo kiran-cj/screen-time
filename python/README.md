@@ -13,11 +13,18 @@ Every dependency added later gets its own line in `bench/`, so its cost is visib
 | `config.py` | Settings and their defaults (spec section 12) | No |
 | `report.py` | Daily totals by app and category, run on demand | No |
 | `platform_win.py` | Hidden window, event hooks, lock/power/shutdown messages, last input time | Yes |
-| `tray.py` | Tray icon: today's report, pause, quit | Yes |
+| `tray.py` | Tray icon: opens the window, today's report, pause, quit | Yes |
+| `uidata.py` | The window's numbers: per-hour and per-day totals, averages, category edits | No |
+| `ui_logic.py` | Themes, easing, text effects, the sweep gesture, text fields, labels | No |
+| `view.py` | The window's contents: layout, painting, mouse and keyboard, animation | No |
+| `gfx.py` | The drawing interface, and a Pillow version of it for tests and screenshots | No |
+| `gfx_win.py` | The same drawing interface on GDI+ (shapes) and GDI (ClearType text) | Yes |
+| `window.py` | The Screen Time window: a fixed 380 x 520 Win32 window hosting the view | Yes |
+| `demo.py` | A made-up database and offscreen renders | No |
 | `__main__.py` | Wires the pieces together | - |
 
-Only `platform_win.py` and `tray.py` touch the Windows API, through `ctypes` from the standard
-library, so the MVP has no runtime dependencies. Everything else is plain logic and is
+Only `platform_win.py`, `tray.py`, `window.py`, `gfx_win.py` and `icon_win.py` touch the Windows
+API, through `ctypes` from the standard library, so the MVP has no runtime dependencies. Everything else is plain logic and is
 tested by feeding it simulated events, so the tests run on any OS.
 
 ## Running it
@@ -33,8 +40,26 @@ python -m screentime autostart on
 ```
 
 Data is stored in `%LOCALAPPDATA%\ScreenTime\screentime.db`, with warnings logged next to it in
-`screentime.log`. Right-click the tray icon for today's report, pause, "Start with Windows" and quit; double-click it to
-open the report.
+`screentime.log`. Double-click the tray icon to open the Screen Time window. Right-click it for
+the window, today's report, pause, "Start with Windows" and quit.
+
+## The window
+
+A small, fixed-size window in its own process (`python -m screentime window`), so the tracker
+stays small; closing it leaves the tracker running.
+
+- **Day / Week**: today's total, how it compares with your daily average (or last week), a bar
+  per hour (or day) with idle time as a darker cap, time by category, and the most used apps.
+  ◀ ▶ go back as far as the data goes. Averages appear once there are 7 days of history.
+- **Hover a bar**: it fills with category colours and the categories show that hour (or day).
+- **Click a category** to show only its apps; drag categories to reorder them.
+- **Right-click an app** to move it to another category or a new one; **right-click a
+  category** to rename it (type, then Enter), recolour it, or delete it (its apps go to Other).
+- **Settings**: dark or light theme, Start with Windows, Pause tracking, and where the data is.
+- While open it asks the tracker to write what it has buffered and refreshes every minute. After
+  3 minutes without input it stops refreshing (yellow square in the footer) until you're back.
+
+There is one more thing to find on the chart.
 
 "Start with Windows" adds a `ScreenTime` entry to the per-user Run key (it shows in Task
 Manager's Startup apps). Windows runs that entry from `C:\Windows\System32`, so the command

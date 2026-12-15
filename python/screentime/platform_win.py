@@ -67,6 +67,11 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 DESKTOP_SWITCHDESKTOP = 0x0100
 ERROR_ALREADY_EXISTS = 183
 
+FLUSH_MESSAGE = "ScreenTime.Flush"
+"""Registered message the window sends so the tracker writes what it has buffered."""
+PAUSE_MESSAGE = "ScreenTime.TogglePause"
+"""Registered message the window's Pause switch sends."""
+
 IDLE_TIMER_ID = 1
 TIMER_TOLERANCE_MS = 5_000  # lets Windows batch our wake-up with others
 
@@ -122,6 +127,7 @@ def _declare() -> None:
         (kernel32.CloseHandle, [H], B),
         (kernel32.QueryFullProcessImageNameW, [H, D, wintypes.LPWSTR, ctypes.POINTER(D)], B),
         (kernel32.CreateMutexW, [wintypes.LPVOID, B, wintypes.LPCWSTR], H),
+        (user32.RegisterWindowMessageW, [wintypes.LPCWSTR], U),
         (wtsapi32.WTSRegisterSessionNotification, [wintypes.HWND, D], B),
         (wtsapi32.WTSUnRegisterSessionNotification, [wintypes.HWND], B),
     ]
@@ -139,6 +145,10 @@ _declare()
 
 # ---------------------------------------------------------------------------- queries
 
+EXE_PATHS: dict[str, str] = {}
+"""Full path of each exe seen, by lower-case file name, so the window can show its icon."""
+
+
 def process_exe(pid: int) -> str | None:
     handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
@@ -148,7 +158,10 @@ def process_exe(pid: int) -> str | None:
         buf = ctypes.create_unicode_buffer(size.value)
         if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
             return None
-        return os.path.basename(buf.value).lower()
+        exe = os.path.basename(buf.value).lower()
+        if exe not in EXE_PATHS:
+            EXE_PATHS[exe] = buf.value
+        return exe
     finally:
         kernel32.CloseHandle(handle)
 
@@ -259,8 +272,13 @@ class WindowsHost:
         self.tray = TrayIcon(self)
         self.tray.show()
 
+        self.register_message(user32.RegisterWindowMessageW(FLUSH_MESSAGE), self._on_flush_request)
+        self.register_message(user32.RegisterWindowMessageW(PAUSE_MESSAGE), self._on_pause_request)
+
         self._locked = session_locked()
-        self.app.start(now_ms(), foreground_exe(), self._locked)
+        exe = foreground_exe()
+        self.app.start(now_ms(), exe, self._locked)
+        self._note_path(exe)
         self._update_timer()
 
         msg = wintypes.MSG()
@@ -288,6 +306,20 @@ class WindowsHost:
         """Let the tray route its own window messages through this window."""
         self._handlers[msg] = handler
 
+    def _on_flush_request(self, wparam, lparam) -> int:
+        self.app.flush(now_ms())
+        return 0
+
+    def _on_pause_request(self, wparam, lparam) -> int:
+        self.toggle_pause()
+        if self.tray:
+            self.tray.update_tip()
+        return 0
+
+    def _note_path(self, exe: str | None) -> None:
+        if exe and exe in EXE_PATHS:
+            self.app.storage.note_app_path(exe, EXE_PATHS[exe])
+
     def toggle_pause(self) -> None:
         now = now_ms()
         if self.app.paused:
@@ -301,7 +333,9 @@ class WindowsHost:
     def _on_win_event(self, hook, event, hwnd, id_object, id_child, thread, time_ms) -> None:
         try:
             if event == EVENT_SYSTEM_FOREGROUND and not self.app.paused:
-                self.app.on_foreground(now_ms(), window_exe(hwnd))
+                exe = window_exe(hwnd)
+                self.app.on_foreground(now_ms(), exe)
+                self._note_path(exe)
                 self._update_timer()
         except Exception:
             log.exception("foreground event failed")

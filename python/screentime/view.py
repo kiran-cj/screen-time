@@ -1,0 +1,1173 @@
+"""The Screen Time window's contents: layout, painting, mouse and keyboard, animation.
+
+No Windows calls here. ``window.py`` hosts this in a real Win32 window and feeds it messages;
+tests host it with a fake and paint it with Pillow. Everything is in logical (96 dpi) pixels on
+a fixed 380 x 496 client area.
+
+Painting records hit areas as it goes, so input is matched against exactly what was drawn.
+"""
+
+from __future__ import annotations
+
+import random
+import time
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from typing import Protocol
+
+from .gfx import Canvas, Font
+from .ui_logic import (
+    THEMES,
+    Anim,
+    SweepDetector,
+    TextField,
+    Theme,
+    day_label,
+    decipher,
+    ease_out,
+    lerp,
+    nice_hours,
+    scramble,
+    week_label,
+)
+from .uidata import (
+    HOUR_MS,
+    IDLE_NAME,
+    PALETTE,
+    Category,
+    EditError,
+    UiData,
+    format_minutes,
+    normalise_hex,
+    week_start,
+)
+from .uidata import View as Snapshot
+
+CW, CH = 380, 496
+PAD = 8
+RIGHT = CW - PAD
+FOOT_H = 24
+FOOT_Y = CH - FOOT_H
+
+F_UI = Font(11)
+F_SMALL = Font(10)
+F_MORE = Font(10.5)
+F_HEAD = Font(9.5, spacing=0.6)
+F_BIG = Font(28)
+F_MONO = Font(10, mono=True)
+
+CHART_X = 36
+CHART_W = RIGHT - CHART_X
+CHART_TOP = 104
+CHART_H = 62
+CHART_BASE = CHART_TOP + CHART_H
+APP_ROW = 17
+
+HOVER_MS = 500
+HINT_IN_MS, HINT_HOLD_MS = 180, 4000
+HINT_MAX = 3
+DISCO_MS = 3000
+DISCO_FRAME_MS = 130
+HINT_TEXT = "Right-click to edit category"
+
+
+class Host(Protocol):
+    """What the view needs from the window that holds it."""
+
+    def now_ms(self) -> int: ...
+    def invalidate(self) -> None: ...
+    def tracker_running(self) -> bool: ...
+    def toggle_pause(self) -> None: ...
+    def autostart_enabled(self) -> bool: ...
+    def set_autostart(self, on: bool) -> None: ...
+    def db_path(self) -> str: ...
+    def theme_changed(self, theme: Theme) -> None: ...
+    def set_cursor(self, name: str) -> None: ...
+
+
+@dataclass
+class AppMenu:
+    exe: str
+    current: str | None
+    x: float = 0
+    y: float = 0
+    w: float = 150
+    h: float = 0
+
+
+@dataclass
+class CatMenu:
+    name: str | None
+    """The category being edited, or None while creating one."""
+    exe: str | None = None
+    """New category only: the app that moves into it."""
+    color: str | None = None
+    x: float = 0
+    y: float = 0
+    w: float = 206
+    h: float = 0
+    name_field: TextField = field(default_factory=lambda: TextField(max_len=24))
+    hex_field: TextField = field(default_factory=lambda: TextField(max_len=7))
+    focus: str | None = None
+    """``"name"``, ``"hex"`` or None."""
+    name_error: str = ""
+    hex_error: str = ""
+    confirm: bool = False
+    deletable: bool = True
+
+
+@dataclass
+class Drag:
+    name: str
+    y0: float
+    grab: float
+    y: float
+    active: bool = False
+
+
+class ScreenTimeView:
+    def __init__(self, data: UiData, host: Host, clock=None, today=None, seed: int | None = None) -> None:
+        self.data = data
+        self.host = host
+        self.clock = clock or (lambda: time.monotonic() * 1000)
+        self._today_fn = today or date.today
+        self.rng = random.Random(seed)
+        self.theme = THEMES.get(data.get_setting("ui_theme", "dark") or "dark", THEMES["dark"])
+
+        self.page = "main"
+        self.kind = "day"
+        self.day = self._today_fn()
+        self.monday = week_start(self.day)
+        self.snap: Snapshot | None = None
+        self.cats: list[Category] = []
+        self.paused = False
+        self.idle = False
+        self.updated_at: datetime | None = None
+
+        self.hover: tuple | None = None
+        self.mouse: tuple[float, float] | None = None
+        self.bar: int | None = None
+        self.filter: str | None = None
+        self.expanded = False
+        self.scroll = 0
+        self.menu: AppMenu | CatMenu | None = None
+        self.drag: Drag | None = None
+        self._pending_pause: bool | None = None
+
+        self._hits: list[tuple[tuple, tuple[float, float, float, float]]] = []
+        self._bar_anim = Anim(HOVER_MS)
+        self._cat_anim = Anim(HOVER_MS)
+        self._seg_anim = Anim(160)
+        self._seg_from = 0.0
+        self._lines_now: dict[str, float] = {}
+        self._lines_from: dict[str, float] = {}
+        self._cat_seed = 0
+        self._hint_t0: float | None = None
+        self._hint_count = 0
+        self._hint_app: str | None = None
+        self._sweep = SweepDetector()
+        self._disco_t0: float | None = None
+        self._disco_seed = self.rng.randrange(1 << 30)
+        self.rows_fit = 6
+
+    # ================================================================= data
+
+    @property
+    def today(self) -> date:
+        return self._today_fn()
+
+    def reload(self) -> None:
+        today = self.today
+        now = self.host.now_ms()
+        if self.day > today:
+            self.day = today
+        if self.kind == "day":
+            self.snap = self.data.day_view(self.day, now, today)
+        else:
+            self.snap = self.data.week_view(self.monday, now, today)
+        self.cats = self.data.categories()
+        if self.filter and self.filter not in {c.name for c in self.cats}:
+            self.filter = None
+        self.paused = self.data.paused
+        self._pending_pause = None
+        self.updated_at = datetime.now()
+        self.host.invalidate()
+
+    def day_changed(self, old_today: date) -> None:
+        """Called after midnight: a window that was showing today moves on to the new today."""
+        if self.day == old_today:
+            self.day = self.today
+        if self.monday == week_start(old_today):
+            self.monday = week_start(self.today)
+
+    def colors(self) -> dict[str, str]:
+        c = {cat.name: self.theme.cat(cat.color) for cat in self.cats}
+        c[IDLE_NAME] = self.theme.idle
+        return c
+
+    def set_idle(self, idle: bool) -> None:
+        if idle != self.idle:
+            self.idle = idle
+            self.host.invalidate()
+
+    def status(self) -> tuple[str, str]:
+        """(square colour, footer text)."""
+        t = self.theme
+        stamp = self.updated_at.strftime("%H:%M") if self.updated_at else "--:--"
+        paused = self.paused if self._pending_pause is None else self._pending_pause
+        if not self.host.tracker_running():
+            return t.t3, "Tracker not running"
+        if paused:
+            return t.t3, "Paused"
+        if self.idle:
+            return t.yellow, f"Idle · paused at {stamp}"
+        return t.green, f"Updated {stamp}"
+
+    # ============================================================ animation
+
+    def animating(self) -> bool:
+        now = self.clock()
+        return (self._bar_anim.running(now) or self._cat_anim.running(now) or self._seg_anim.running(now)
+                or self._hint_t0 is not None or self._disco_t0 is not None)
+
+    def tick(self) -> bool:
+        """Advance time-based effects; returns whether another frame is needed."""
+        now = self.clock()
+        if self._hint_t0 is not None and now - self._hint_t0 > 2 * HINT_IN_MS + HINT_HOLD_MS:
+            self._hint_t0 = None
+        if self._disco_t0 is not None and now - self._disco_t0 > DISCO_MS:
+            self._disco_t0 = None
+            self._start_cat_anim()
+        hint_el = now - self._hint_t0 if self._hint_t0 is not None else -1
+        holding = (HINT_IN_MS + 20 < hint_el < HINT_IN_MS + HINT_HOLD_MS
+                   and not (self._bar_anim.running(now) or self._cat_anim.running(now)
+                            or self._seg_anim.running(now) or self._disco_t0 is not None))
+        if not holding:  # nothing moves while the hint just sits there, so skip those repaints
+            self.host.invalidate()
+        return self.animating()
+
+    def _start_cat_anim(self) -> None:
+        self._lines_from = dict(self._lines_now)
+        self._cat_seed = self.rng.randrange(1 << 30)
+        self._cat_anim.start(self.clock())
+
+    def disco(self) -> bool:
+        return self._disco_t0 is not None
+
+    # ================================================================ paint
+
+    def _hit(self, key: tuple, x: float, y: float, w: float, h: float) -> None:
+        self._hits.append((key, (x, y, w, h)))
+
+    def hit_test(self, x: float, y: float) -> tuple | None:
+        for key, (hx, hy, hw, hh) in reversed(self._hits):
+            if hx <= x < hx + hw and hy <= y < hy + hh:
+                return key
+        return None
+
+    def paint(self, c: Canvas) -> None:
+        self._hits = []
+        t = self.theme
+        c.rect(0, 0, CW, CH, t.bg)
+        if self.snap is None:
+            self.reload()
+        if self.page == "settings":
+            self._paint_settings(c)
+            return
+        self._paint_header(c)
+        self._paint_chart(c)
+        y = self._paint_categories(c)
+        self._paint_apps(c, y)
+        self._paint_footer(c)
+        if self.menu is not None:
+            self._hit(("menu-outside",), 0, 0, CW, CH)
+            if isinstance(self.menu, AppMenu):
+                self._paint_app_menu(c, self.menu)
+            else:
+                self._paint_cat_menu(c, self.menu)
+
+    def _button(self, c: Canvas, key: tuple, x, y, w, h, radius=6.0) -> None:
+        """A plain control: its outline shows only while the mouse is over it."""
+        self._hit(key, x, y, w, h)
+        if self.hover == key and self.menu is None and self.drag is None:
+            c.frame(x, y, w, h, self.theme.hover, radius=radius)
+
+    # ---------------------------------------------------------------- header
+
+    def _paint_header(self, c: Canvas) -> None:
+        t = self.theme
+        snap = self.snap
+        # Day | Week segmented control; the selected pill slides.
+        c.rect(PAD, 8, CW - 2 * PAD, 20, t.seg, radius=8)
+        half = (CW - 2 * PAD - 2) / 2
+        target = 0.0 if self.kind == "day" else 1.0
+        pos = lerp(self._seg_from, target, ease_out(self._seg_anim.progress(self.clock())))
+        c.rect(PAD + 1 + pos * half, 9, half, 18, t.seg_on, radius=7)
+        for i, (label, kind) in enumerate((("Day", "day"), ("Week", "week"))):
+            key = ("seg", kind)
+            self._hit(key, PAD + 1 + i * half, 8, half, 20)
+            on = kind == self.kind
+            color = t.seg_on_text if on else (t.t1 if self.hover == key else t.t2)
+            c.text(PAD + 1 + i * half, 8, half, 20, label, F_UI, color, "c")
+
+        # ◀ label ▶
+        ny = 31
+        for key, x, enabled, left in ((("prev",), PAD, snap.has_prev, True),
+                                      (("next",), RIGHT - 24, snap.has_next, False)):
+            if enabled:
+                self._button(c, key, x, ny, 24, 18)
+            color = t.acc if enabled else t.disabled
+            cx, cy = x + 12, ny + 9
+            pts = ([(cx - 4, cy), (cx + 3, cy - 4.5), (cx + 3, cy + 4.5)] if left
+                   else [(cx + 4, cy), (cx - 3, cy - 4.5), (cx - 3, cy + 4.5)])
+            c.polygon(pts, color)
+        label = day_label(self.day, self.today) if self.kind == "day" else week_label(self.monday, self.today)
+        c.text(PAD + 28, ny, CW - 2 * PAD - 56, 18, label, F_UI, t.t1, "c")
+
+        # Total and how it compares.
+        c.text(PAD - 1, 50, 300, 30, format_minutes(snap.total_ms), F_BIG, t.t1)
+        arrow, text = self.compare_text()
+        x = PAD
+        if arrow:
+            ax, ay = x + 3, 87
+            if arrow == "down":
+                c.line(ax, ay - 4, ax, ay + 3.5, t.t3, 1.1)
+                c.polyline([(ax - 2.6, ay + 1), (ax, ay + 3.8), (ax + 2.6, ay + 1)], t.t3, 1.1)
+            else:
+                c.line(ax, ay - 3.5, ax, ay + 4, t.t3, 1.1)
+                c.polyline([(ax - 2.6, ay - 1), (ax, ay - 3.8), (ax + 2.6, ay - 1)], t.t3, 1.1)
+            x += 10
+        c.text(x, 80, RIGHT - x, 14, text, F_SMALL, t.t3)
+
+    def compare_text(self) -> tuple[str | None, str]:
+        s = self.snap
+        if s.kind == "day":
+            if s.average_ms is None:
+                return None, "First week · averages start after 7 days"
+            avg = format_minutes(s.average_ms)
+            if s.compare_pct == 0:
+                return None, f"Same as your daily average ({avg})"
+            arrow = "down" if s.compare_pct < 0 else "up"
+            return arrow, f"{abs(s.compare_pct)}% from your daily average ({avg})"
+        per_day = format_minutes(s.per_day_ms or 0)
+        if s.compare_pct is None:
+            return None, f"{per_day} a day · no data for the week before"
+        if s.compare_pct == 0:
+            return None, f"Same as last week ({per_day} a day)"
+        arrow = "down" if s.compare_pct < 0 else "up"
+        return arrow, f"{abs(s.compare_pct)}% from last week ({per_day} a day)"
+
+    # ----------------------------------------------------------------- chart
+
+    def _chart_scale(self) -> tuple[int, list[str]]:
+        s = self.snap
+        if s.kind == "day":
+            return HOUR_MS, ["60m", "30m"]
+        tallest = max([b.active_ms + b.idle_ms for b in s.buckets] + [s.average_ms or 0, 1])
+        top = nice_hours(tallest)
+        return top * HOUR_MS, [f"{top}h", f"{top // 2}h"]
+
+    def bar_rects(self) -> list[tuple[float, float]]:
+        """(x, width) of each bar."""
+        n = len(self.snap.buckets)
+        if n == 24:
+            gap = 2.0
+            w = (CHART_W - gap * (n - 1)) / n
+            return [(CHART_X + i * (w + gap), w) for i in range(n)]
+        slot = CHART_W / n
+        return [(CHART_X + i * slot + 8, slot - 16) for i in range(n)]
+
+    def _paint_chart(self, c: Canvas) -> None:
+        t = self.theme
+        s = self.snap
+        scale, labels = self._chart_scale()
+        for frac, label in ((1.0, labels[0]), (0.5, labels[1])):
+            y = CHART_BASE - CHART_H * frac
+            c.line(CHART_X, y, RIGHT, y, t.line, 1, dash=(3, 3))
+            c.text(PAD - 2, y - 7, 24, 14, label, F_SMALL, t.t3, "r")
+        c.line(CHART_X, CHART_BASE + 0.5, RIGHT, CHART_BASE + 0.5, t.line, 1)
+
+        now = self.clock()
+        colors = self.colors()
+        order = [cat.name for cat in self.cats]
+        disco = self._disco_t0 is not None
+        frame = int((now - self._disco_t0) / DISCO_FRAME_MS) if disco else 0
+        palette = list(colors.values())[:-1] or [t.bar]
+        fill = ease_out(self._bar_anim.progress(now))
+
+        rects = self.bar_rects()
+        for i, (b, (x, w)) in enumerate(zip(s.buckets, rects, strict=True)):
+            slot_w = CHART_W / len(rects)
+            self._hit(("bar", i), CHART_X + i * slot_w, CHART_TOP - 6, slot_w, CHART_H + 6)
+            active, idle = b.active_ms, b.idle_ms
+            if disco:
+                r = random.Random(self._disco_seed + frame * 97 + i)
+                if active + idle == 0 and r.random() < 0.6:
+                    continue
+                h_act = CHART_H * r.uniform(0.15, 0.95)
+                c.rect(x, CHART_BASE - h_act, w, h_act, r.choice(palette), radius=2, top_only=True)
+                continue
+            if active + idle == 0:
+                continue
+            h_act = min(CHART_H, active / scale * CHART_H)
+            h_idle = min(CHART_H - h_act, idle / scale * CHART_H)
+            top = CHART_BASE - h_act - h_idle
+            if h_idle > 0:
+                c.rect(x, top, w, h_idle, t.idle, radius=2, top_only=True)
+            if h_act > 0:
+                c.rect(x, CHART_BASE - h_act, w, h_act, t.bar, radius=0 if h_idle > 0 else 2, top_only=True)
+            if i == self.bar and h_act > 0:
+                # Glass fill: category colours rise from the bottom.
+                limit = h_act * fill
+                y = CHART_BASE
+                for name in order:
+                    ms = b.by_category.get(name, 0)
+                    if not ms or limit <= 0:
+                        continue
+                    seg = min(limit, ms / max(active, 1) * h_act)
+                    flat = h_idle > 0 or seg < limit or y - seg > top + 0.5
+                    c.rect(x, y - seg, w, seg, colors.get(name, t.bar),
+                           radius=0 if flat else 2, top_only=True)
+                    y -= seg
+                    limit -= seg
+
+        if s.kind == "week":
+            avg = s.average_ms or s.per_day_ms
+            if avg:
+                y = CHART_BASE - min(CHART_H, avg / scale * CHART_H)
+                c.line(CHART_X, y, RIGHT, y, t.acc, 1, dash=(4, 3), alpha=0.7)
+
+        # X labels.
+        if s.kind == "day":
+            for k, label in enumerate(("00", "06", "12", "18", "24")):
+                x = CHART_X + k * CHART_W / 4
+                align = "l" if k == 0 else "r" if k == 4 else "c"
+                bx = x if k == 0 else x - 30 if k == 4 else x - 15
+                c.text(bx, CHART_BASE + 2, 30, 14, label, F_SMALL, t.t3, align)
+        else:
+            slot = CHART_W / 7
+            for i, b in enumerate(s.buckets):
+                color = t.t1 if i == self.bar else t.t3
+                c.text(CHART_X + i * slot, CHART_BASE + 2, slot, 14, f"{b.start:%a}", F_SMALL, color, "c")
+
+        if self.bar is not None and not disco:
+            self._paint_tag(c, self.bar, scale)
+
+    def _paint_tag(self, c: Canvas, i: int, scale: int) -> None:
+        t = self.theme
+        b = self.snap.buckets[i]
+        when = f"{b.start:%H}:00" if self.snap.kind == "day" else f"{b.start:%a} {b.start.day} {b.start:%b}"
+        label = f"{when} · {format_minutes(b.active_ms)}"
+        w = c.measure(label, F_SMALL) + 14
+        x, bw = self.bar_rects()[i]
+        bar_top = CHART_BASE - min(CHART_H, (b.active_ms + b.idle_ms) / scale * CHART_H)
+        tx = x + bw + 4
+        if tx + w > RIGHT + 4:
+            tx = x - 4 - w
+        ty = min(max(bar_top - 2, CHART_TOP - 12), CHART_BASE - 15)
+        c.rect(tx + 0.5, ty + 1.5, w, 15, "#000000", alpha=t.shadow * 0.5, radius=7.5)
+        c.rect(tx, ty, w, 15, t.pop, radius=7.5)
+        c.text(tx, ty, w, 15, label, F_SMALL, t.t1, "c")
+
+    # ------------------------------------------------------------ categories
+
+    def category_values(self) -> tuple[dict[str, int], int, int]:
+        """(time per category, idle time, full length of a line) for what is shown now."""
+        s = self.snap
+        if self.bar is not None:
+            b = s.buckets[self.bar]
+            if s.kind == "day":
+                return b.by_category, b.idle_ms, HOUR_MS
+            values = b.by_category
+            scale = s.average_ms or max(list(values.values()) + [b.idle_ms, 1])
+            return values, b.idle_ms, scale
+        scale = s.scale_ms or max(list(s.by_category.values()) + [1])
+        return s.by_category, s.idle_ms, scale
+
+    def category_rows(self) -> list[str]:
+        names = [c.name for c in self.cats]
+        if self.drag and self.drag.active:
+            names.remove(self.drag.name)
+            names.insert(self.drag_target(), self.drag.name)
+        return names + [IDLE_NAME]
+
+    def _row_h(self) -> float:
+        return 20 if len(self.cats) + 1 <= 8 else 17
+
+    CAT_TOP = 198
+
+    def drag_target(self) -> int:
+        n = len(self.cats)
+        idx = round((self.drag.y - self.drag.grab - self.CAT_TOP) / self._row_h())
+        return max(0, min(n - 1, idx))
+
+    def _paint_categories(self, c: Canvas) -> float:
+        t = self.theme
+        c.text(PAD, 184, 200, 12, "CATEGORIES", F_HEAD, t.t3)
+        values, idle_ms, scale = self.category_values()
+        colors = self.colors()
+        now = self.clock()
+        p = self._cat_anim.progress(now)
+        e = ease_out(p)
+        disco = self._disco_t0 is not None
+        frame = int((now - self._disco_t0) / DISCO_FRAME_MS) if disco else 0
+        rh = self._row_h()
+        y = self.CAT_TOP
+        menu_cat = self.menu.name if isinstance(self.menu, CatMenu) else None
+        floating = None
+        for name in self.category_rows():
+            ms = idle_ms if name == IDLE_NAME else values.get(name, 0)
+            target = min(1.0, ms / scale) if scale else 0.0
+            frac = lerp(self._lines_from.get(name, target), target, e) if p < 1 else target
+            self._lines_now[name] = frac
+            text = format_minutes(ms)
+            if disco:
+                r = random.Random(self._disco_seed + frame * 31 + hash(name) % 1000)
+                frac = r.random()
+                text = scramble(text, self._disco_seed + frame * 7 + len(name))
+            elif p < 1:
+                text = decipher(text, p, self._cat_seed + len(name))
+            if self.drag and self.drag.active and name == self.drag.name:
+                c.frame(PAD - 4, y - 1, CW - 2 * PAD + 8, rh, t.hover, radius=6)
+                floating = (name, frac, text)
+            else:
+                highlight = name == menu_cat or (name == self.filter and self.menu is None)
+                self._cat_row(c, name, y, rh, frac, text, colors, highlight)
+            if name != IDLE_NAME:
+                self._hit(("cat", name), 0, y - 1, CW, rh)
+            y += rh
+        if floating:
+            fy = self.drag.y - self.drag.grab
+            c.rect(PAD - 6 + 2, fy + 3, CW - 2 * PAD + 12, rh, "#000000", alpha=t.shadow * 0.6, radius=6)
+            c.rect(PAD - 6, fy - 1, CW - 2 * PAD + 12, rh, t.pop, radius=6)
+            self._cat_row(c, floating[0], fy, rh, floating[1], floating[2], colors, False)
+        return y
+
+    def _cat_row(self, c, name, y, rh, frac, text, colors, highlight) -> None:
+        t = self.theme
+        if highlight:
+            c.rect(PAD - 4, y - 1, CW - 2 * PAD + 8, rh, t.off, radius=6)
+        dim = name in (IDLE_NAME,) or any(cat.is_other and cat.name == name for cat in self.cats)
+        color = colors.get(name, t.bar)
+        tc = t.t3 if dim else t.t1
+        c.rect(PAD, y + 2.5, 8, 8, color, radius=2)
+        c.text(PAD + 12, y - 1, 240, 15, name, F_UI, tc)
+        c.text(RIGHT - 90, y - 1, 90, 15, text, F_UI, tc, "r")
+        track = t.off if not highlight else t.bg
+        c.rect(PAD + 12, y + 13, RIGHT - PAD - 12, 3, track, radius=1.5)
+        if frac > 0:
+            c.rect(PAD + 12, y + 13, max(3.0, (RIGHT - PAD - 12) * frac), 3, color, radius=1.5)
+
+    # ------------------------------------------------------------- most used
+
+    def visible_apps(self):
+        apps = self.snap.apps
+        if self.filter:
+            apps = [a for a in apps if a.category == self.filter]
+        return apps
+
+    def _paint_apps(self, c: Canvas, y: float) -> None:
+        t = self.theme
+        hy = y + 2
+        heading = "MOST USED" if not self.filter else f"MOST USED · {self.filter.upper()}"
+        c.text(PAD, hy, 280, 12, heading, F_HEAD, t.t3)
+        apps = self.visible_apps()
+        top = hy + 15
+        bottom = FOOT_Y - 2
+        self.rows_fit = max(1, int((bottom - top) // APP_ROW))
+        more = len(apps) > self.rows_fit
+        if more or self.expanded:
+            label = "Show less" if self.expanded else "Show more"
+            w = c.measure(label, F_MORE) + 12
+            self._button(c, ("more",), RIGHT - w + 6, hy - 3, w, 17)
+            c.text(RIGHT - w + 6, hy - 3, w, 17, label, F_MORE, t.acc, "c")
+        if not apps:
+            text = "No apps yet" if not self.filter else f"No apps in {self.filter} here"
+            c.text(PAD, top, 300, APP_ROW, text, F_UI, t.t3)
+            return
+        if not self.expanded:
+            self.scroll = 0
+        self.scroll = max(0, min(self.scroll, max(0, len(apps) - self.rows_fit)))
+        shown = apps[self.scroll: self.scroll + self.rows_fit + (1 if self.expanded else 0)]
+        colors = self.colors()
+        cats = {cat.name for cat in self.cats}
+        menu_exe = self.menu.exe if isinstance(self.menu, AppMenu) else None
+        c.push_clip(0, top, CW, self.rows_fit * APP_ROW)
+        for k, app in enumerate(shown):
+            ry = top + k * APP_ROW
+            key = ("app", app.exe)
+            if ry < top + self.rows_fit * APP_ROW:
+                self._hit(key, 0, ry, CW - 6, APP_ROW)
+            hl = (self.hover == key and self.menu is None and self.drag is None) or app.exe == menu_exe
+            if hl:
+                c.rect(PAD - 4, ry, CW - 2 * PAD + 8, APP_ROW, t.off, radius=6)
+            dim = app.uncategorised or app.category not in cats
+            if not dim:
+                c.rect(PAD - 2 if hl else PAD - 6, ry + 4, 3, APP_ROW - 8, colors.get(app.category, t.bar),
+                       radius=1.5)
+            if not c.icon(app.exe, PAD + 1, ry + 0.5, 16):
+                c.rect(PAD + 1, ry + 0.5, 16, 16, t.off, radius=3)
+                c.frame(PAD + 4.5, ry + 4, 9, 9, t.t3, radius=1, width=1)
+            tc = t.t3 if dim else t.t1
+            time_w = 60
+            label_w = 0
+            if dim:
+                label_w = c.measure("Uncategorised", F_SMALL) + 14
+                c.text(RIGHT - time_w - label_w, ry, label_w, APP_ROW, "Uncategorised", F_SMALL, t.t3, "r")
+            name_w = RIGHT - time_w - label_w - (PAD + 22)
+            c.text(PAD + 22, ry, name_w, APP_ROW, app.name, F_UI, tc)
+            c.text(RIGHT - time_w, ry, time_w, APP_ROW, format_minutes(app.ms), F_UI, tc, "r")
+        c.pop_clip()
+        if self.expanded and len(apps) > self.rows_fit:
+            track_h = self.rows_fit * APP_ROW
+            thumb = max(12, track_h * self.rows_fit / len(apps))
+            span = len(apps) - self.rows_fit
+            ty = top + (track_h - thumb) * (self.scroll / span if span else 0)
+            c.rect(CW - 4, ty, 2, thumb, t.t3, alpha=0.6, radius=1)
+
+    # ---------------------------------------------------------------- footer
+
+    def _paint_footer(self, c: Canvas) -> None:
+        t = self.theme
+        now = self.clock()
+        offset = 0.0
+        if self._hint_t0 is not None:
+            el = now - self._hint_t0
+            if el < HINT_IN_MS:
+                offset = ease_out(el / HINT_IN_MS)
+            elif el < HINT_IN_MS + HINT_HOLD_MS:
+                offset = 1.0
+            else:
+                offset = 1 - ease_out((el - HINT_IN_MS - HINT_HOLD_MS) / HINT_IN_MS)
+        c.push_clip(0, FOOT_Y, CW, FOOT_H)
+        y = FOOT_Y - offset * FOOT_H
+        square, text = self.status()
+        if self._disco_t0 is not None:
+            square = PALETTE[int((now - self._disco_t0) / DISCO_FRAME_MS) % len(PALETTE)]
+        c.rect(PAD, y + 9, 6, 6, square, radius=2)
+        c.text(PAD + 12, y, 220, FOOT_H, text, F_UI, t.t3)
+        w = c.measure("Settings", F_UI) + 30
+        bx = RIGHT - w + 4
+        if offset < 1:
+            self._button(c, ("settings",), bx, y + 3, w, 18)
+        self._gear(c, bx + 11, y + 12, t.acc)
+        c.text(bx + 20, y, w - 20, FOOT_H, "Settings", F_UI, t.acc)
+        if offset > 0:
+            c.text(PAD, y + FOOT_H, CW - 2 * PAD, FOOT_H, HINT_TEXT, F_UI, t.t2)
+        c.pop_clip()
+
+    def _gear(self, c: Canvas, cx: float, cy: float, color: str) -> None:
+        import math
+
+        pts = []
+        for k in range(16):
+            a = k * math.pi / 8
+            r = 5.2 if k % 2 == 0 else 4.0
+            pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+        pts.append(pts[0])
+        c.polyline(pts, color, 1.2)
+        c.ring(cx, cy, 1.9, color, 1.2)
+
+    # ----------------------------------------------------------------- menus
+
+    def _popup(self, c: Canvas, x, y, w, h) -> None:
+        t = self.theme
+        c.rect(x + 1, y + 3, w, h, "#000000", alpha=t.shadow * 0.45, radius=9)
+        c.rect(x, y, w, h, t.pop, radius=8)
+        c.frame(x, y, w, h, t.line, radius=8)
+
+    def _place(self, menu, x: float, y: float) -> None:
+        menu.x = max(4, min(x + 2, CW - 4 - menu.w))
+        menu.y = max(4, min(y + 2, CH - 4 - menu.h))
+
+    def _app_menu_height(self) -> float:
+        return 4 + 18 + 18 * len(self.cats) + 7 + 18 + 4
+
+    def _paint_app_menu(self, c: Canvas, m: AppMenu) -> None:
+        t = self.theme
+        m.h = self._app_menu_height()
+        self._popup(c, m.x, m.y, m.w, m.h)
+        self._hit(("menu-bg",), m.x, m.y, m.w, m.h)
+        x, y, w = m.x + 4, m.y + 4, m.w - 8
+        c.text(x + 6, y, w - 12, 18, "Category", F_SMALL, t.t3)
+        y += 18
+        for cat in self.cats:
+            key = ("am-cat", cat.name)
+            self._hit(key, x, y, w, 18)
+            if cat.name == m.current or self.hover == key:
+                c.rect(x, y, w, 18, t.off, radius=5)
+            c.rect(x + 6, y + 5, 8, 8, t.cat(cat.color), radius=2)
+            c.text(x + 20, y, w - 40, 18, cat.name, F_UI, t.t1)
+            if cat.name == m.current:
+                c.polyline([(x + w - 15, y + 9), (x + w - 12, y + 12), (x + w - 7, y + 6)], t.t1, 1.3)
+            y += 18
+        c.line(x + 2, y + 3.5, x + w - 2, y + 3.5, t.line, 1)
+        y += 7
+        key = ("am-new",)
+        self._hit(key, x, y, w, 18)
+        if self.hover == key:
+            c.rect(x, y, w, 18, t.off, radius=5)
+        c.frame(x + 6, y + 5, 8, 8, t.t3, radius=2)
+        c.text(x + 20, y, w - 24, 18, "New category…", F_UI, t.t1)
+
+    def _cat_menu_height(self, m: CatMenu) -> float:
+        if m.confirm:
+            return 76
+        return 4 + 20 + 7 + 20 + 22 + (7 + 18 if m.deletable else 0) + 4
+
+    def _paint_cat_menu(self, c: Canvas, m: CatMenu) -> None:
+        t = self.theme
+        m.h = self._cat_menu_height(m)
+        self._popup(c, m.x, m.y, m.w, m.h)
+        self._hit(("menu-bg",), m.x, m.y, m.w, m.h)
+        x, y, w = m.x + 4, m.y + 4, m.w - 8
+        if m.confirm:
+            c.text(x + 6, y + 2, w - 12, 18, f"Delete {m.name}?", F_UI, t.t1)
+            c.text(x + 6, y + 19, w - 12, 14, "Its apps move to Other", F_SMALL, t.t3)
+            by = y + 42
+            for key, label, color, bx in ((("cm-yes",), "Delete", t.red, x + 2),
+                                          (("cm-no",), "Cancel", t.t2, x + 66)):
+                bw = c.measure(label, F_UI) + 18
+                self._button(c, key, bx, by, bw, 20)
+                c.text(bx, by, bw, 20, label, F_UI, color, "c")
+            return
+
+        # Name: plain text, brightens under the mouse; type and press Enter to rename.
+        key = ("cm-name",)
+        self._hit(key, x, y, w, 20)
+        field_x = x + 6
+        text = m.name_field.text
+        err_w = c.measure(m.name_error, F_SMALL) + 8 if m.name_error else 0
+        if text:
+            c.text(field_x, y, w - 12 - err_w, 20, text, F_UI, t.t1)
+        else:
+            placeholder = m.name or "Name"
+            color = t.t2 if self.hover == key or m.focus == "name" else t.t3
+            c.text(field_x, y, w - 12 - err_w, 20, placeholder, F_UI, color)
+        if m.focus == "name":
+            cx = field_x + c.measure(text[: m.name_field.caret], F_UI)
+            c.line(cx + 0.5, y + 4, cx + 0.5, y + 16, t.t1, 1)
+        if m.name_error:
+            c.text(x + w - err_w - 4, y, err_w, 20, m.name_error, F_SMALL, t.red, "r")
+        y += 20
+        c.line(x + 2, y + 3.5, x + w - 2, y + 3.5, t.line, 1)
+        y += 7
+
+        # Swatches: colours other categories use are faded; the current one is ringed.
+        taken = {cat.color for cat in self.cats if cat.name != m.name}
+        for i, color in enumerate(PALETTE):
+            cx = x + 12 + i * 17
+            cy = y + 10
+            self._hit(("cm-sw", i), cx - 8, y, 17, 20)
+            alpha = 0.22 if color in taken else 1.0
+            c.circle(cx, cy, 6, t.cat(color), alpha=alpha)
+            if color == m.color:
+                c.ring(cx, cy, 8.5, t.t1, 1.5)
+            elif self.hover == ("cm-sw", i) and color not in taken:
+                c.ring(cx, cy, 8.5, t.hover, 1)
+        y += 20
+
+        # Hex box.
+        c.text(x + 6, y, 30, 22, "Hex", F_SMALL, t.t2)
+        bx, bw = x + 32, 70
+        self._hit(("cm-hex",), bx, y + 3, bw, 16)
+        c.rect(bx, y + 3, bw, 16, t.off, radius=5)
+        if m.hex_error:
+            c.frame(bx, y + 3, bw, 16, t.red, radius=5)
+        c.text(bx + 6, y + 3, bw - 10, 16, m.hex_field.text, F_MONO, t.t1)
+        if m.focus == "hex":
+            cx = bx + 6 + c.measure(m.hex_field.text[: m.hex_field.caret], F_MONO)
+            c.line(cx + 0.5, y + 6, cx + 0.5, y + 16, t.t1, 1)
+        if m.hex_error:
+            c.text(bx + bw + 6, y, w - (bx + bw + 6 - x), 22, m.hex_error, F_SMALL, t.red)
+        y += 22
+
+        if m.deletable:
+            c.line(x + 2, y + 3.5, x + w - 2, y + 3.5, t.line, 1)
+            y += 7
+            key = ("cm-del",)
+            self._hit(key, x, y, w, 18)
+            if self.hover == key:
+                c.rect(x, y, w, 18, t.off, radius=5)
+            c.text(x + 6, y, w - 12, 18, "Delete…", F_UI, t.red)
+
+    # -------------------------------------------------------------- settings
+
+    def _paint_settings(self, c: Canvas) -> None:
+        t = self.theme
+        w = c.measure("‹ Back", F_UI) + 14
+        self._button(c, ("back",), PAD - 4, 7, w, 20)
+        c.text(PAD - 4, 7, w, 20, "‹ Back", F_UI, t.acc, "c")
+        c.text(0, 7, CW, 20, "Settings", F_UI, t.t1, "c")
+        c.text(PAD, 40, 200, 12, "GENERAL", F_HEAD, t.t3)
+
+        y = 54
+        rows = ("Theme", "Start with Windows", "Pause tracking")
+        running = self.host.tracker_running()
+        for k, label in enumerate(rows):
+            c.text(PAD, y, 200, 30, label, F_UI, t.t1 if (k < 2 or running) else t.t3)
+            if k == 0:
+                self._theme_toggle(c, y + 6)
+            elif k == 1:
+                self._switch(c, ("autostart",), y + 6, self.host.autostart_enabled(), True)
+            else:
+                paused = self.paused if self._pending_pause is None else self._pending_pause
+                self._switch(c, ("pause",), y + 6, paused, running)
+            if k < len(rows) - 1:
+                c.line(PAD, y + 30.5, RIGHT, y + 30.5, t.line, 1)
+            y += 30
+
+        c.line(PAD, CH - 30.5, RIGHT, CH - 30.5, t.line, 1)
+        c.text(PAD, CH - 28, CW - 2 * PAD, 20, f"Data: {self.host.db_path()}", F_SMALL, t.t3)
+
+    def _theme_toggle(self, c: Canvas, y: float) -> None:
+        t = self.theme
+        widths = [c.measure(s, F_UI) + 24 for s in ("Dark", "Light")]
+        total = sum(widths) + 2
+        x = RIGHT - total
+        c.rect(x, y, total, 18, t.seg, radius=8)
+        bx = x + 1
+        for label, w in zip(("Dark", "Light"), widths, strict=True):
+            key = ("theme", label.lower())
+            on = self.theme.name == label.lower()
+            self._hit(key, bx, y, w, 18)
+            if on:
+                c.rect(bx, y + 1, w, 16, t.seg_on, radius=7)
+            color = t.seg_on_text if on else (t.t1 if self.hover == key else t.t2)
+            c.text(bx, y, w, 18, label, F_UI, color, "c")
+            bx += w
+
+    def _switch(self, c: Canvas, key: tuple, y: float, on: bool, enabled: bool) -> None:
+        t = self.theme
+        x = RIGHT - 30
+        if enabled:
+            self._hit(key, x - 4, y - 2, 38, 22)
+        alpha = 1.0 if enabled else 0.45
+        c.rect(x, y, 30, 18, t.green if on else t.off, alpha=alpha, radius=9)
+        kx = x + 19 if on else x + 9
+        c.circle(kx + 0.5 if on else kx - 0.5, y + 9, 7, "#FFFFFF" if on else "#BBBBBB", alpha=alpha)
+        if self.hover == key:
+            c.frame(x - 2, y - 2, 34, 22, t.hover, radius=11)
+
+    # ================================================================ input
+
+    def mouse_move(self, x: float, y: float) -> None:
+        self.mouse = (x, y)
+        if self.drag is not None:
+            if not self.drag.active and abs(y - self.drag.y0) > 4:
+                self.drag.active = True
+                self.host.set_cursor("move")
+            self.drag.y = y
+            if self.drag.active:
+                self.host.invalidate()
+                return
+        key = self.hit_test(x, y)
+        if self.menu is not None and key is not None and key[0] in ("menu-outside",):
+            key = None
+        self._set_hover(key, x)
+        in_chart = (self.page == "main" and self.menu is None and CHART_X <= x <= RIGHT
+                    and CHART_TOP - 6 <= y <= CHART_BASE)
+        if in_chart and self._disco_t0 is None and self._sweep.feed(self.clock(), x):
+            self._disco_t0 = self.clock()
+            self._disco_seed = self.rng.randrange(1 << 30)
+            self.host.invalidate()
+        if self.menu is not None and isinstance(self.menu, CatMenu):
+            self.host.set_cursor("ibeam" if key in (("cm-name",), ("cm-hex",)) else "arrow")
+
+    def mouse_leave(self) -> None:
+        self.mouse = None
+        if self.drag is None:
+            self._set_hover(None, None)
+
+    def _set_hover(self, key: tuple | None, x: float | None) -> None:
+        bar = key[1] if key and key[0] == "bar" and self.menu is None else None
+        if bar is not None and self.snap.buckets[bar].active_ms + self.snap.buckets[bar].idle_ms == 0:
+            bar = None
+        if bar != self.bar:
+            self.bar = bar
+            if bar is not None:
+                self._bar_anim.start(self.clock())
+            self._start_cat_anim()
+        if key != self.hover:
+            self.hover = key
+            if key and key[0] == "app" and self.menu is None and key[1] != self._hint_app:
+                self._hint_app = key[1]
+                self._maybe_hint()
+            self.host.invalidate()
+
+    def _maybe_hint(self) -> None:
+        if self._hint_t0 is None and self._hint_count < HINT_MAX:
+            self._hint_count += 1
+            self._hint_t0 = self.clock()
+
+    def mouse_down(self, x: float, y: float, button: str = "left") -> None:
+        key = self.hit_test(x, y)
+        if self.menu is not None:
+            if key is None or key[0] == "menu-outside":
+                self.close_menu()
+            else:
+                self._menu_click(key, button)
+            self.host.invalidate()
+            return
+        if key is None:
+            return
+        kind = key[0]
+        if button == "right":
+            if kind == "cat":
+                self.open_cat_menu(key[1], x, y)
+            elif kind == "app":
+                self.open_app_menu(key[1], x, y)
+            return
+        if kind == "seg":
+            self.set_kind(key[1])
+        elif kind == "prev":
+            self.step(-1)
+        elif kind == "next":
+            self.step(1)
+        elif kind == "cat":
+            self.drag = Drag(key[1], y, y - self._row_top(key[1]), y)
+        elif kind == "more":
+            self.expanded = not self.expanded
+            self.scroll = 0
+        elif kind == "settings":
+            self.page = "settings"
+            self._set_hover(None, None)
+        elif kind == "back":
+            self.page = "main"
+            self._set_hover(None, None)
+        elif kind == "theme":
+            self.set_theme(key[1])
+        elif kind == "autostart":
+            self.host.set_autostart(not self.host.autostart_enabled())
+        elif kind == "pause":
+            current = self.paused if self._pending_pause is None else self._pending_pause
+            self._pending_pause = not current
+            self.host.toggle_pause()
+        self.host.invalidate()
+
+    def _row_top(self, name: str) -> float:
+        names = [c.name for c in self.cats]
+        return self.CAT_TOP + names.index(name) * self._row_h()
+
+    def mouse_up(self, x: float, y: float, button: str = "left") -> None:
+        drag, self.drag = self.drag, None
+        if drag is None:
+            return
+        self.host.set_cursor("arrow")
+        if drag.active:
+            self.drag = drag
+            order = self.category_rows()[:-1]
+            self.drag = None
+            self.data.reorder_categories(order)
+            self.reload()
+        elif self.hit_test(x, y) == ("cat", drag.name):
+            self.filter = None if self.filter == drag.name else drag.name
+            self.scroll = 0
+        self.mouse_move(x, y)
+        self.host.invalidate()
+
+    def wheel(self, notches: float) -> None:
+        if self.expanded and self.page == "main" and self.menu is None:
+            n = len(self.visible_apps())
+            self.scroll = max(0, min(max(0, n - self.rows_fit), self.scroll - round(notches * 2)))
+            self.host.invalidate()
+
+    def key(self, name: str) -> None:
+        """Keys by name: esc, enter, back, delete, left, right, home, end."""
+        m = self.menu
+        if isinstance(m, CatMenu) and m.focus:
+            f = m.name_field if m.focus == "name" else m.hex_field
+            if name == "enter":
+                self._submit(m)
+            elif name == "esc":
+                f.set("" if m.focus == "name" else (m.color or ""))
+                m.focus = None
+                m.name_error = m.hex_error = ""
+            elif name == "back":
+                f.backspace()
+            elif name == "delete":
+                f.delete()
+            elif name in ("left", "right", "home", "end"):
+                getattr(f, name)()
+            self.host.invalidate()
+            return
+        if name == "esc":
+            if m is not None:
+                self.close_menu()
+            elif self.page == "settings":
+                self.page = "main"
+            elif self.filter:
+                self.filter = None
+            self.host.invalidate()
+        elif m is None and self.page == "main" and name in ("left", "right"):
+            ok = self.snap.has_prev if name == "left" else self.snap.has_next
+            if ok:
+                self.step(-1 if name == "left" else 1)
+
+    def char(self, ch: str) -> None:
+        m = self.menu
+        if not isinstance(m, CatMenu) or m.confirm or not ch.isprintable():
+            return
+        if m.focus is None:
+            m.focus = "name"
+        f = m.name_field if m.focus == "name" else m.hex_field
+        f.insert(ch)
+        if m.focus == "name":
+            m.name_error = ""
+        else:
+            m.hex_error = ""
+        self.host.invalidate()
+
+    # ------------------------------------------------------------- actions
+
+    def set_kind(self, kind: str) -> None:
+        if kind == self.kind:
+            return
+        self._seg_from = 0.0 if self.kind == "day" else 1.0
+        self._seg_anim.start(self.clock())
+        self.kind = kind
+        if kind == "week":
+            self.monday = week_start(self.day)
+        else:
+            sunday = self.monday + timedelta(days=6)
+            self.day = min(self.today, sunday) if self.monday <= self.today else sunday
+        self.bar = None
+        self.reload()
+
+    def step(self, delta: int) -> None:
+        if self.kind == "day":
+            self.day = self.day + timedelta(days=delta)
+        else:
+            self.monday = self.monday + timedelta(days=7 * delta)
+            if self.monday <= self.today <= self.monday + timedelta(days=6):
+                self.day = self.today
+            else:
+                self.day = self.monday + timedelta(days=6) if delta < 0 else self.monday
+        self.bar = None
+        self.reload()
+
+    def set_theme(self, name: str) -> None:
+        self.theme = THEMES[name]
+        self.data.set_setting("ui_theme", name)
+        self.host.theme_changed(self.theme)
+        self.host.invalidate()
+
+    def open_app_menu(self, exe: str, x: float, y: float) -> None:
+        app = next((a for a in self.snap.apps if a.exe == exe), None)
+        current = None if app is None or app.uncategorised else app.category
+        m = AppMenu(exe, current)
+        m.h = self._app_menu_height()
+        self._place(m, x, y)
+        self.menu = m
+        self._set_hover(None, None)
+        self.host.invalidate()
+
+    def open_cat_menu(self, name: str | None, x: float, y: float, exe: str | None = None) -> None:
+        if name is None:
+            free = self.data.free_colors()
+            m = CatMenu(None, exe=exe, color=free[0] if free else None, deletable=False)
+            m.focus = "name"
+        else:
+            cat = next(c for c in self.cats if c.name == name)
+            m = CatMenu(name, color=cat.color, deletable=not cat.is_other)
+        m.hex_field.set(m.color or "")
+        m.h = self._cat_menu_height(m)
+        self._place(m, x, y)
+        self.menu = m
+        self._set_hover(None, None)
+        self.host.invalidate()
+
+    def close_menu(self) -> None:
+        self.menu = None
+        self.host.set_cursor("arrow")
+        self.host.invalidate()
+
+    def _menu_click(self, key: tuple, button: str) -> None:
+        m = self.menu
+        kind = key[0]
+        if isinstance(m, AppMenu):
+            if kind == "am-cat":
+                self.data.assign_app(m.exe, key[1])
+                self.close_menu()
+                self.reload()
+            elif kind == "am-new":
+                self.open_cat_menu(None, m.x - 2, m.y - 2, exe=m.exe)
+            return
+        if kind == "cm-name":
+            m.focus = "name"
+        elif kind == "cm-hex":
+            m.focus = "hex"
+            m.hex_field.end()
+        elif kind == "cm-sw":
+            self._pick_color(m, PALETTE[key[1]])
+        elif kind == "cm-del":
+            m.confirm = True
+            m.focus = None
+        elif kind == "cm-no":
+            m.confirm = False
+        elif kind == "cm-yes":
+            self.data.delete_category(m.name)
+            if self.filter == m.name:
+                self.filter = None
+            self.close_menu()
+            self.reload()
+        m2 = self.menu
+        if isinstance(m2, CatMenu):
+            m2.h = self._cat_menu_height(m2)
+            m2.y = max(4, min(m2.y, CH - 4 - m2.h))
+
+    def _pick_color(self, m: CatMenu, color: str) -> None:
+        taken = {cat.color for cat in self.cats if cat.name != m.name}
+        if color in taken:
+            m.hex_error = "Colour in use"
+            return
+        m.hex_error = ""
+        if m.name is not None:
+            try:
+                self.data.recolor_category(m.name, color)
+            except EditError as err:
+                m.hex_error = str(err)
+                return
+            self.reload()
+        m.color = color
+        m.hex_field.set(color)
+
+    def _submit(self, m: CatMenu) -> None:
+        if m.focus == "hex":
+            try:
+                color = normalise_hex(m.hex_field.text)
+            except EditError as err:
+                m.hex_error = str(err)
+                return
+            self._pick_color(m, color)
+            if not m.hex_error:
+                m.focus = None
+            return
+        text = m.name_field.text
+        if m.name is None:
+            if not m.color:
+                m.hex_error = "Pick a colour"
+                return
+            try:
+                self.data.create_category(text, m.color, m.exe)
+            except EditError as err:
+                if str(err) == "Colour in use" or str(err) == "Invalid code":
+                    m.hex_error = str(err)
+                else:
+                    m.name_error = str(err)
+                return
+            self.close_menu()
+            self.reload()
+            return
+        if not text.strip():
+            m.focus = None
+            return
+        try:
+            new = self.data.rename_category(m.name, text)
+        except EditError as err:
+            m.name_error = str(err)
+            return
+        if self.filter == m.name:
+            self.filter = new
+        self.close_menu()
+        self.reload()

@@ -1,8 +1,9 @@
-"""Tray icon with Today's report, Pause/Resume, Start with Windows and Quit.
+"""Tray icon: double-click opens the Screen Time window; the menu has Open Screen Time,
+Today's report, Pause/Resume, Start with Windows and Quit.
 
 Built on ``Shell_NotifyIconW`` through ``ctypes`` and the host's hidden window, so it adds no
-dependency and no extra thread. The report opens in its own console process, keeping the
-always-on tracker small (spec: the report runs separately).
+dependency and no extra thread. The window and the report each run in their own process, keeping
+the always-on tracker small (spec: the report runs separately).
 """
 
 from __future__ import annotations
@@ -34,10 +35,11 @@ NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x1, 0x2, 0x4
 MF_STRING, MF_SEPARATOR, MF_CHECKED = 0x0, 0x800, 0x8
 TPM_RIGHTBUTTON, TPM_RETURNCMD, TPM_NONOTIFY = 0x2, 0x100, 0x80
 IDI_APPLICATION = 32512
+SM_CXSMICON = 49
 CREATE_NEW_CONSOLE = 0x10
 
 TRAY_MESSAGE = WM_APP + 1
-CMD_REPORT, CMD_PAUSE, CMD_QUIT, CMD_AUTOSTART = 1, 2, 3, 4
+CMD_REPORT, CMD_PAUSE, CMD_QUIT, CMD_AUTOSTART, CMD_WINDOW = 1, 2, 3, 4, 5
 
 
 class GUID(ctypes.Structure):
@@ -84,6 +86,8 @@ user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
 user32.GetCursorPos.restype = wintypes.BOOL
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.GetSystemMetrics.restype = ctypes.c_int
 
 
 class TrayIcon:
@@ -95,7 +99,7 @@ class TrayIcon:
         self._data.uID = 1
         self._data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
         self._data.uCallbackMessage = TRAY_MESSAGE
-        self._data.hIcon = user32.LoadIconW(None, IDI_APPLICATION)
+        self._data.hIcon = _tray_icon()
         self._data.szTip = "Screen Time"
         host.register_message(TRAY_MESSAGE, self._on_tray_message)
         # Explorer broadcasts this after it restarts; the icon has to be added again.
@@ -111,6 +115,9 @@ class TrayIcon:
         self._data.szTip = text
         shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self._data))
 
+    def update_tip(self) -> None:
+        self._set_tip("Screen Time (paused)" if self.host.app.paused else "Screen Time")
+
     def _on_taskbar_created(self, wparam, lparam) -> int:
         self.show()
         return 0
@@ -118,13 +125,14 @@ class TrayIcon:
     def _on_tray_message(self, wparam, lparam) -> int:
         event = lparam & 0xFFFF
         if event == WM_LBUTTONDBLCLK:
-            self.open_report()
+            self.open_window()
         elif event in (WM_RBUTTONUP, WM_CONTEXTMENU):
             self._show_menu()
         return 0
 
     def _show_menu(self) -> None:
         menu = user32.CreatePopupMenu()
+        user32.AppendMenuW(menu, MF_STRING, CMD_WINDOW, "Open Screen Time")
         user32.AppendMenuW(menu, MF_STRING, CMD_REPORT, "Today's report")
         pause_label = "Resume tracking" if self.host.app.paused else "Pause tracking"
         user32.AppendMenuW(menu, MF_STRING, CMD_PAUSE, pause_label)
@@ -141,15 +149,33 @@ class TrayIcon:
         user32.PostMessageW(self.host.hwnd, WM_NULL, 0, 0)
         user32.DestroyMenu(menu)
 
-        if cmd == CMD_REPORT:
+        if cmd == CMD_WINDOW:
+            self.open_window()
+        elif cmd == CMD_REPORT:
             self.open_report()
         elif cmd == CMD_PAUSE:
             self.host.toggle_pause()
-            self._set_tip("Screen Time (paused)" if self.host.app.paused else "Screen Time")
+            self.update_tip()
         elif cmd == CMD_AUTOSTART:
             autostart.set_enabled(not autostart.is_enabled())
         elif cmd == CMD_QUIT:
             self.host.quit()
+
+    def _launch(self, python: Path, args: list[str], flags: int = 0) -> None:
+        package_root = str(Path(__file__).resolve().parents[1])
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, env.get("PYTHONPATH")]))
+        subprocess.Popen([str(python), "-m", "screentime", *args], creationflags=flags, env=env)
+
+    def open_window(self) -> None:
+        """Commit what is buffered, then open the window in its own process (no console).
+        A window that is already open comes to the front instead."""
+        self.host.app.flush(now_ms())
+        python = Path(sys.executable)
+        pythonw = python.with_name("pythonw.exe")
+        if pythonw.exists():
+            python = pythonw
+        self._launch(python, ["--db", str(self.host.app.storage.path), "window"])
 
     def open_report(self) -> None:
         """Commit what is buffered, then show the report in its own console window."""
@@ -157,11 +183,18 @@ class TrayIcon:
         python = Path(sys.executable)
         if python.name.lower() == "pythonw.exe":  # pythonw has no console to print to
             python = python.with_name("python.exe")
-        package_root = str(Path(__file__).resolve().parents[1])
-        env = dict(os.environ)
-        env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, env.get("PYTHONPATH")]))
-        subprocess.Popen(
-            [str(python), "-m", "screentime", "report", "--wait", "--db", str(self.host.app.storage.path)],
-            creationflags=CREATE_NEW_CONSOLE,
-            env=env,
-        )
+        db = str(self.host.app.storage.path)
+        self._launch(python, ["report", "--wait", "--db", db], CREATE_NEW_CONSOLE)
+
+
+def _tray_icon() -> int:
+    """The checker icon at the tray's size, or the stock application icon if that fails."""
+    try:
+        from .icon_win import make_icon
+
+        icon = make_icon(user32.GetSystemMetrics(SM_CXSMICON) or 16)
+        if icon:
+            return icon
+    except OSError:
+        pass
+    return user32.LoadIconW(None, IDI_APPLICATION)

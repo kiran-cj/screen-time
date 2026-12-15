@@ -19,7 +19,7 @@ def rows(db, sql):
 
 
 def test_schema_and_seed(db):
-    assert db.get_meta("schema_version") == "1"
+    assert db.get_meta("schema_version") == "2"
     assert db.get_meta("implementation") == "python"
     assert rows(db, "SELECT category FROM categories WHERE exe = 'code.exe'") == [("Development",)]
 

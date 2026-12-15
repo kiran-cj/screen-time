@@ -29,6 +29,7 @@ class App:
 
     def start(self, now: int, foreground_exe: str | None, locked: bool) -> None:
         self.storage.recover(self.settings.min_span_ms)
+        self.storage.set_meta("paused", "0")
         self.tracker.start(now, foreground_exe, locked)
         self.flush(now)
 
@@ -60,12 +61,14 @@ class App:
             self.paused = True
             self.tracker.shutdown(now)
             self.flush(now)
+            self.storage.set_meta("paused", "1")
 
     def unpause(self, now: int, foreground_exe: str | None, locked: bool) -> None:
         if self.paused:
             self.paused = False
             self.tracker.start(now, foreground_exe, locked)
             self.flush(now)
+            self.storage.set_meta("paused", "0")
 
     def stop(self, now: int) -> None:
         self.tracker.shutdown(now)
