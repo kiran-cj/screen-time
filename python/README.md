@@ -54,8 +54,12 @@ stays small; closing it leaves the tracker running.
   ◀ ▶ go back as far as the data goes. Averages appear once there are 7 days of history.
 - **Hover a bar**: it fills with category colours and the categories show that hour (or day).
 - **Click a category** to show only its apps; drag categories to reorder them.
-- **Right-click an app** to move it to another category or a new one; **right-click a
-  category** to rename it (type, then Enter), recolour it, or delete it (its apps go to Other).
+- **Right-click an app** to rename it (just type, then Enter; an empty name goes back to the
+  automatic one) or move it to another category or a new one; **right-click a category** to
+  rename it, recolour it, or delete it (its apps go to Other).
+- **App names** come from the built-in list, else from the app itself (its file description or
+  product name, or a Store app's package name), else the exe name. A name you type wins
+  everywhere, including the report.
 - **Settings**: dark or light theme, Start with Windows, Pause tracking, and where the data is.
 - While open it asks the tracker to write what it has buffered and refreshes every minute. After
   3 minutes without input it stops refreshing (yellow square in the footer) until you're back.

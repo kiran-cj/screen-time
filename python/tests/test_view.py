@@ -124,10 +124,36 @@ def test_app_menu_assigns_a_category(env):
     exe = view.snap.apps[0].exe
     click(view, ("app", exe), "right")
     assert isinstance(view.menu, AppMenu)
-    assert "Category" in paint(view)
+    assert view.snap.apps[0].name in paint(view) and "Category" not in paint(view)
     click(view, ("am-cat", "Social"))
     assert view.menu is None
     assert next(a for a in view.snap.apps if a.exe == exe).category == "Social"
+
+
+def test_rename_an_app_by_typing_in_its_menu(env):
+    view, host, _ = env
+    exe = "chrome.exe"
+    click(view, ("app", exe), "right")
+    assert "Google Chrome" in paint(view)
+    view.mouse_move(*center(view, ("am-name",)))
+    assert host.cursor == "ibeam"
+    for ch in "Chrome":  # typing replaces the shown name, nothing to clear first
+        view.char(ch)
+    assert "Chrome" in paint(view) and view.menu.focus
+    view.key("enter")
+    assert view.menu is None
+    assert next(a for a in view.snap.apps if a.exe == exe).name == "Chrome"
+    # Esc while typing keeps the name.
+    click(view, ("app", exe), "right")
+    view.char("X")
+    view.key("esc")
+    assert view.menu is not None and not view.menu.focus
+    view.key("esc")
+    # An empty name goes back to the automatic or built-in one.
+    click(view, ("app", exe), "right")
+    click(view, ("am-name",))
+    view.key("enter")
+    assert next(a for a in view.snap.apps if a.exe == exe).name == "Google Chrome"
 
 
 def test_new_category_from_app_menu(env):

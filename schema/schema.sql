@@ -60,8 +60,17 @@ CREATE TABLE IF NOT EXISTS app_paths (
     path  TEXT NOT NULL
 );
 
+-- App names. `auto_name` is read from the app itself (file description, product name, or Store
+-- package name); `custom_name` is what the user typed in the window. The name shown is
+-- custom_name, else categories.display_name (unless it is just the exe), else auto_name, else exe.
+CREATE TABLE IF NOT EXISTS app_names (
+    exe          TEXT PRIMARY KEY CHECK (exe = lower(exe)),
+    auto_name    TEXT,
+    custom_name  TEXT
+);
+
 -- Key/value store. Known keys:
---   schema_version   integer, currently 1
+--   schema_version   integer, currently 3
 --   implementation   'python' or 'cpp'
 --   last_seen        ms UTC, refreshed periodically for crash recovery
 --   open_span        JSON of the span currently open, so it survives a crash
@@ -73,4 +82,4 @@ CREATE TABLE IF NOT EXISTS meta (
     value  TEXT NOT NULL
 );
 
-INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '2');
+INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '3');

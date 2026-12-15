@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Protocol
 
+from .appnames import MAX_NAME
 from .gfx import Canvas, Font
 from .ui_logic import (
     THEMES,
@@ -89,10 +90,14 @@ class Host(Protocol):
 class AppMenu:
     exe: str
     current: str | None
+    name: str = ""
+    """The app's name as shown now; typing replaces it."""
     x: float = 0
     y: float = 0
-    w: float = 150
+    w: float = 170
     h: float = 0
+    name_field: TextField = field(default_factory=lambda: TextField(max_len=MAX_NAME))
+    focus: bool = False
 
 
 @dataclass
@@ -681,7 +686,7 @@ class ScreenTimeView:
         menu.y = max(4, min(y + 2, CH - 4 - menu.h))
 
     def _app_menu_height(self) -> float:
-        return 4 + 18 + 18 * len(self.cats) + 7 + 18 + 4
+        return 4 + 20 + 7 + 18 * len(self.cats) + 7 + 18 + 4
 
     def _paint_app_menu(self, c: Canvas, m: AppMenu) -> None:
         t = self.theme
@@ -689,8 +694,21 @@ class ScreenTimeView:
         self._popup(c, m.x, m.y, m.w, m.h)
         self._hit(("menu-bg",), m.x, m.y, m.w, m.h)
         x, y, w = m.x + 4, m.y + 4, m.w - 8
-        c.text(x + 6, y, w - 12, 18, "Category", F_SMALL, t.t3)
-        y += 18
+        # The app's name: grey, brightens under the mouse; type to replace it, Enter to save.
+        key = ("am-name",)
+        self._hit(key, x, y, w, 20)
+        text = m.name_field.text
+        if text:
+            c.text(x + 6, y, w - 12, 20, text, F_UI, t.t1)
+        else:
+            color = t.t2 if self.hover == key or m.focus else t.t3
+            c.text(x + 6, y, w - 12, 20, m.name, F_UI, color)
+        if m.focus:
+            cx = x + 6 + min(w - 12, c.measure(text[: m.name_field.caret], F_UI))
+            c.line(cx + 0.5, y + 4, cx + 0.5, y + 16, t.t1, 1)
+        y += 20
+        c.line(x + 2, y + 3.5, x + w - 2, y + 3.5, t.line, 1)
+        y += 7
         for cat in self.cats:
             key = ("am-cat", cat.name)
             self._hit(key, x, y, w, 18)
@@ -871,8 +889,8 @@ class ScreenTimeView:
             self._disco_t0 = self.clock()
             self._disco_seed = self.rng.randrange(1 << 30)
             self.host.invalidate()
-        if self.menu is not None and isinstance(self.menu, CatMenu):
-            self.host.set_cursor("ibeam" if key in (("cm-name",), ("cm-hex",)) else "arrow")
+        if self.menu is not None:
+            self.host.set_cursor("ibeam" if key in (("cm-name",), ("cm-hex",), ("am-name",)) else "arrow")
 
     def mouse_leave(self) -> None:
         self.mouse = None
@@ -975,6 +993,23 @@ class ScreenTimeView:
     def key(self, name: str) -> None:
         """Keys by name: esc, enter, back, delete, left, right, home, end."""
         m = self.menu
+        if isinstance(m, AppMenu) and m.focus:
+            f = m.name_field
+            if name == "enter":
+                self.data.rename_app(m.exe, f.text)
+                self.close_menu()
+                self.reload()
+            elif name == "esc":
+                f.set("")
+                m.focus = False
+            elif name == "back":
+                f.backspace()
+            elif name == "delete":
+                f.delete()
+            elif name in ("left", "right", "home", "end"):
+                getattr(f, name)()
+            self.host.invalidate()
+            return
         if isinstance(m, CatMenu) and m.focus:
             f = m.name_field if m.focus == "name" else m.hex_field
             if name == "enter":
@@ -1006,6 +1041,11 @@ class ScreenTimeView:
 
     def char(self, ch: str) -> None:
         m = self.menu
+        if isinstance(m, AppMenu) and ch.isprintable():
+            m.focus = True
+            m.name_field.insert(ch)
+            self.host.invalidate()
+            return
         if not isinstance(m, CatMenu) or m.confirm or not ch.isprintable():
             return
         if m.focus is None:
@@ -1055,7 +1095,7 @@ class ScreenTimeView:
     def open_app_menu(self, exe: str, x: float, y: float) -> None:
         app = next((a for a in self.snap.apps if a.exe == exe), None)
         current = None if app is None or app.uncategorised else app.category
-        m = AppMenu(exe, current)
+        m = AppMenu(exe, current, name=app.name if app else exe)
         m.h = self._app_menu_height()
         self._place(m, x, y)
         self.menu = m
@@ -1086,7 +1126,9 @@ class ScreenTimeView:
         m = self.menu
         kind = key[0]
         if isinstance(m, AppMenu):
-            if kind == "am-cat":
+            if kind == "am-name":
+                m.focus = True
+            elif kind == "am-cat":
                 self.data.assign_app(m.exe, key[1])
                 self.close_menu()
                 self.reload()
