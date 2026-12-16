@@ -54,7 +54,8 @@ running just opens the window.
 ## The window
 
 A small, fixed-size window in its own process (`python -m screentime window`), so the tracker
-stays small; closing it leaves the tracker running.
+stays small; closing it leaves the tracker running, and if the tracker ends (Quit, or End task
+in Task Manager) the window closes too.
 
 - **Day / Week**: today's total, how it compares with your daily average (or last week), a bar
   per hour (or day) with idle time as a darker cap, time by category, and the most used apps

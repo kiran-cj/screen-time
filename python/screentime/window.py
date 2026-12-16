@@ -24,7 +24,7 @@ from pathlib import Path
 from . import gfx_win, icon_win, iconimage, imagein_win, launch, updates, winsize
 from .platform_win import FLUSH_MESSAGE, PAUSE_MESSAGE, UPDATE_MESSAGE, UPDATE_REQUESTS, last_input_utc
 from .storage import Storage
-from .ui_logic import Theme
+from .ui_logic import Theme, TrackerWatch
 from .uidata import UiData
 from .view import CH, CW, ScreenTimeView
 
@@ -248,6 +248,7 @@ class ScreenTimeWindow:
         self.update_msg = user32.RegisterWindowMessageW(UPDATE_MESSAGE)
         self._update_file = updates.state_path(self.db)
         self._update_mtime = self._mtime()
+        self._tracker_watch = TrackerWatch()
         self._moving = False
         self.view = ScreenTimeView(self.data, self)
 
@@ -332,6 +333,10 @@ class ScreenTimeWindow:
             return 0.0
 
     def _poll_update(self) -> None:
+        if self._tracker_watch.lost(self.tracker_running()):
+            # The tracker was ended (Task Manager, a crash): the window goes with it.
+            user32.PostMessageW(self.hwnd, WM_CLOSE, 0, 0)
+            return
         mtime = self._mtime()
         if mtime != self._update_mtime:
             state = updates.UpdateState.read(self._update_file)
