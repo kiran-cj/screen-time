@@ -38,12 +38,13 @@ def test_autostart_command_uses_this_interpreter():
 
 
 def _demo_db(tmp_path):
-    from datetime import date, datetime
+    from datetime import date, datetime, time
 
     from screentime.demo import make_demo_db
 
     db = tmp_path / "demo.db"
-    make_demo_db(db, date.today(), datetime.now())
+    # A fixed afternoon, not now: just after midnight today has no use yet and the app list is empty.
+    make_demo_db(db, date.today(), datetime.combine(date.today(), time(16, 2)))
     return db
 
 
