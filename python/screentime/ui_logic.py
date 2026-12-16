@@ -306,3 +306,19 @@ def nice_hours(max_ms: int) -> int:
     while top < hours:
         top += 2
     return top
+
+
+class TrackerWatch:
+    """Whether the tracker the window was opened alongside has gone (CJ, Dec 16): when it is
+    killed (End task, a crash), the window closes too. A window opened with no tracker running
+    stays open and shows "Tracker not running" until one starts and stops again."""
+
+    def __init__(self) -> None:
+        self.seen = False
+
+    def lost(self, running: bool) -> bool:
+        """Feed it whether the tracker is running now; True once a tracker that was seen is gone."""
+        if running:
+            self.seen = True
+            return False
+        return self.seen

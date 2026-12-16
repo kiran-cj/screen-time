@@ -78,7 +78,9 @@ HINT_FIRST_MS = 5_000
 HINT_MAX = 3
 DISCO_MS = 3000
 DISCO_FRAME_MS = 130
-HINT_TEXT = "Right-click to edit category"
+HINT_TEXT = "Right-click to edit app"
+MIN_APP_MS = 2 * 60_000
+"""Apps with less time than this in the day or week shown are left out of the app lists (CJ, Dec 16)."""
 
 
 class Host(Protocol):
@@ -258,12 +260,14 @@ def update_row(state: upd.UpdateState, tracker: bool, can_install: bool, now_ms:
         return UpdateRow([], "Asking GitHub for the latest release", busy_text="Checking…")
     if status == upd.INSTALLING:
         return UpdateRow([], f"Installing {rel.version if rel else 'the update'}", busy_text="Restarting…")
+    # "What's new" stays next to the main button until the new version is installed (CJ, Dec 16).
+    notes = ("What's new", "upd-notes")
     if status == upd.DOWNLOADING and rel:
         total = state.total or rel.exe_size
-        return UpdateRow([("Cancel", "upd-cancel")], "", progress=(state.done, total))
+        return UpdateRow([("Cancel", "upd-cancel"), notes], "", progress=(state.done, total))
     if status == upd.READY and rel:
         sub = f"{rel.version} is downloaded · Screen Time will restart"
-        return UpdateRow([("Install now", "upd-install")], sub)
+        return UpdateRow([("Install now", "upd-install"), notes], sub)
     if status == upd.AVAILABLE and rel:
         out = f"{rel.version} is out"
         if rel.published:
@@ -271,10 +275,11 @@ def update_row(state: upd.UpdateState, tracker: bool, can_install: bool, now_ms:
         if can_install and rel.exe_size:
             out += f" · {megabytes(rel.exe_size)}"
         action = ("Install", "upd-install") if can_install else ("Open on GitHub", "upd-page")
-        return UpdateRow([action, ("What's new", "upd-notes")], out)
+        return UpdateRow([action, notes], out)
     if status == upd.ERROR:
         retry = "upd-install" if rel and can_install else "upd-check"
-        return UpdateRow([("Try again", retry)], state.error or "Something went wrong", error=True)
+        buttons = [("Try again", retry)] + ([notes] if rel else [])
+        return UpdateRow(buttons, state.error or "Something went wrong", error=True)
     if status == upd.UP_TO_DATE and state.checked_ms:
         sub = f"You're up to date · checked {ago(now_ms, state.checked_ms)}"
         return UpdateRow([("Check for updates", "upd-check")], sub)
@@ -745,7 +750,7 @@ class ScreenTimeView:
     # ------------------------------------------------------------- most used
 
     def visible_apps(self):
-        apps = self.snap.apps
+        apps = [a for a in self.snap.apps if a.ms >= MIN_APP_MS]
         if self.filter:
             apps = [a for a in apps if a.category == self.filter]
         return apps

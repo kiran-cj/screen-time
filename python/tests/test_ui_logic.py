@@ -99,3 +99,13 @@ def test_checker_icon_lights_corners_and_centre():
     assert lit[3 * 18 + 3]  # top-left cell
     assert not lit[3 * 18 + 9]  # top-middle cell
     assert lit[9 * 18 + 9]  # centre
+
+
+def test_tracker_watch_closes_the_window_only_after_a_tracker_it_saw_is_gone():
+    from screentime.ui_logic import TrackerWatch
+
+    w = TrackerWatch()
+    assert not w.lost(False)  # opened with no tracker: stay open
+    assert not w.lost(True)
+    assert not w.lost(True)
+    assert w.lost(False)  # the tracker was ended: close

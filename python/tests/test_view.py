@@ -557,3 +557,42 @@ def test_paste_goes_to_the_open_menu(env):
     assert view.menu.name_field.text == "My App"
     assert view.receive_image(_picture())  # an image pasted with the app menu open
     assert view.menu.exe == exe and view.menu.full
+
+
+def test_whats_new_stays_until_installed_and_never_downloads(env):
+    """CJ, Dec 16: What's new disappeared after Back once a download started; it must stay until
+    the new version is installed, and opening it must not ask the tracker for anything."""
+    from screentime.updates import UpdateState
+
+    view, host, _ = env
+    click(view, ("settings",))
+    for status in ("available", "downloading", "ready", "error"):
+        view.update_changed(UpdateState(status=status, latest=RELEASE, done=1, total=10_200_000))
+        assert "What's new" in paint(view), status
+        click(view, ("upd-notes",))
+        assert view.page == "whatsnew"
+        click(view, ("back-settings",))
+        assert view.page == "settings" and "What's new" in paint(view), status
+    assert host.update_requests == []
+    view.update_changed(UpdateState(status="installing", latest=RELEASE))
+    assert "What's new" not in paint(view)
+    view.update_changed(UpdateState(status="uptodate", checked_ms=1))
+    assert "What's new" not in paint(view)
+
+
+def test_apps_under_two_minutes_are_left_out_of_the_lists(env):
+    """CJ, Dec 16: apps with under 2 minutes in the day or week shown are hidden from the lists."""
+    from dataclasses import replace
+
+    from screentime.view import MIN_APP_MS
+
+    view, _, _ = env
+    first, second = view.snap.apps[0], view.snap.apps[1]
+    view.snap.apps[0] = replace(first, ms=MIN_APP_MS - 1, name="Blink")
+    view.snap.apps[1] = replace(second, ms=MIN_APP_MS, name="Two Minutes")
+    shown = [a.exe for a in view.visible_apps()]
+    assert first.exe not in shown and second.exe in shown
+    texts = paint(view)
+    assert "Two Minutes" in texts and "Blink" not in texts
+    view.filter = first.category  # a category's own list leaves it out too
+    assert first.exe not in [a.exe for a in view.visible_apps()]

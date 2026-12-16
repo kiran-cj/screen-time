@@ -14,6 +14,7 @@ Every dependency added later gets its own line in `bench/`, so its cost is visib
 | `report.py` | Daily totals by app and category, run on demand | No |
 | `platform_win.py` | Hidden window, event hooks, lock/power/shutdown messages, last input time | Yes |
 | `tray.py` | Tray icon: opens the window, today's report, pause, quit | Yes |
+| `shortcut.py` | The "Screen Time" Start menu entry ScreenTime.exe makes for itself | Yes |
 | `uidata.py` | The window's numbers: per-hour and per-day totals, averages, category edits | No |
 | `ui_logic.py` | Themes, easing, text effects, the sweep gesture, text fields, labels | No |
 | `view.py` | The window's contents: layout, painting, mouse and keyboard, animation | No |
@@ -44,15 +45,21 @@ python -m screentime autostart on
 
 Data is stored in `%LOCALAPPDATA%\ScreenTime\screentime.db`, with warnings logged next to it in
 `screentime.log`. Double-click the tray icon to open the Screen Time window. Right-click it for
-the window, today's report, pause, "Start with Windows" and quit.
+the window, today's report, pause, "Start with Windows" and quit (which closes the window too).
+
+ScreenTime.exe adds a "Screen Time" entry to the Start menu the first time it runs (and again if
+the exe moves), so Windows search finds it by that name; opening it while the tracker is already
+running just opens the window.
 
 ## The window
 
 A small, fixed-size window in its own process (`python -m screentime window`), so the tracker
-stays small; closing it leaves the tracker running.
+stays small; closing it leaves the tracker running, and if the tracker ends (Quit, or End task
+in Task Manager) the window closes too.
 
 - **Day / Week**: today's total, how it compares with your daily average (or last week), a bar
-  per hour (or day) with idle time as a darker cap, time by category, and the most used apps.
+  per hour (or day) with idle time as a darker cap, time by category, and the most used apps
+  (apps with under 2 minutes in that day or week are left out).
   ◀ ▶ go back as far as the data goes. Averages appear once there are 7 days of history.
 - **Hover a bar**: it fills with category colours and the categories show that hour (or day).
 - **Click a category** to show only its apps; drag categories to reorder them.
@@ -70,7 +77,8 @@ stays small; closing it leaves the tracker running.
   scaling and never bigger than fits; it re-checks when you drop the window on another monitor.
   **−** and **+** in Settings, Ctrl + scroll, or Ctrl + = and Ctrl + - set your own size for that
   monitor; click **Auto** (or press Ctrl + 0) to go back.
-- **Updates** (in Settings): Check for updates, a What's new page, and Install, which downloads the
+- **Updates** (in Settings): Check for updates, a What's new page (there until the new version
+  is installed; opening it never downloads anything), and Install, which downloads the
   new ScreenTime.exe, swaps it in and restarts. "Update automatically" (off by default) checks at
   08:00 UTC each day, or at the next start or wake if the PC was off, downloads straight away and
   restarts once you've been idle for 3 minutes. A check is one anonymous request to GitHub's
