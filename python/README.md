@@ -19,7 +19,8 @@ Every dependency added later gets its own line in `bench/`, so its cost is visib
 | `view.py` | The window's contents: layout, painting, mouse and keyboard, animation | No |
 | `gfx.py` | The drawing interface, and a Pillow version of it for tests and screenshots | No |
 | `gfx_win.py` | The same drawing interface on GDI+ (shapes) and GDI (ClearType text) | Yes |
-| `window.py` | The Screen Time window: a fixed 380 x 520 Win32 window hosting the view | Yes |
+| `window.py` | The Screen Time window: a fixed-layout Win32 window hosting the view | Yes |
+| `winsize.py` | How big the window is drawn: Auto from the screen, or your size per monitor | No |
 | `updates.py` | Checks GitHub for a newer ScreenTime.exe, downloads it and swaps it in | No |
 | `launch.py` | How the app starts copies of itself, from source or as ScreenTime.exe | No |
 | `demo.py` | A made-up database and offscreen renders | No |
@@ -61,7 +62,14 @@ stays small; closing it leaves the tracker running.
 - **App names** come from the built-in list, else from the app itself (its file description or
   product name, or a Store app's package name), else the exe name. A name you type wins
   everywhere, including the report.
-- **Settings**: dark or light theme, Start with Windows, Pause tracking, and where the data is.
+- **Settings**: dark or light theme, window size, Start with Windows, Pause tracking, and where
+  the data is.
+- **Window size**: the layout is 380 x 496 at 100% and is redrawn sharp at any size, so a bigger
+  window just looks bigger. **Auto** (the default) picks the largest 25% step at which the window
+  is at most about half the screen's height and 40% of its width, never below Windows' display
+  scaling and never bigger than fits; it re-checks when you drop the window on another monitor.
+  **−** and **+** in Settings, Ctrl + scroll, or Ctrl + = and Ctrl + - set your own size for that
+  monitor; click **Auto** (or press Ctrl + 0) to go back.
 - **Updates** (in Settings): Check for updates, a What's new page, and Install, which downloads the
   new ScreenTime.exe, swaps it in and restarts. "Update automatically" (off by default) checks at
   08:00 UTC each day, or at the next start or wake if the PC was off, downloads straight away and

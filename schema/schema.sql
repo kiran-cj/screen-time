@@ -69,8 +69,21 @@ CREATE TABLE IF NOT EXISTS app_names (
     custom_name  TEXT
 );
 
+-- Custom app icons set in the window. `icon` is the finished icon, a 64 px square PNG drawn in
+-- place of the exe's own icon. `source` is the image the user gave, shrunk to 256 px on its long
+-- side (PNG), with the crop square (`x,y,side` in source px), style and rounding, so the icon
+-- panel can reopen with the same choices.
+CREATE TABLE IF NOT EXISTS app_icons (
+    exe      TEXT PRIMARY KEY CHECK (exe = lower(exe)),
+    icon     BLOB NOT NULL,
+    source   BLOB,
+    crop     TEXT,
+    style    TEXT NOT NULL DEFAULT 'smooth' CHECK (style IN ('smooth', 'pixel')),
+    rounded  INTEGER NOT NULL DEFAULT 0
+);
+
 -- Key/value store. Known keys:
---   schema_version   integer, currently 3
+--   schema_version   integer, currently 4
 --   implementation   'python' or 'cpp'
 --   last_seen        ms UTC, refreshed periodically for crash recovery
 --   open_span        JSON of the span currently open, so it survives a crash
@@ -82,4 +95,4 @@ CREATE TABLE IF NOT EXISTS meta (
     value  TEXT NOT NULL
 );
 
-INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '3');
+INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '4');

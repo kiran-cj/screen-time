@@ -7,6 +7,7 @@ Shapes go through the GDI+ flat API for antialiasing. Text goes through classic 
 from __future__ import annotations
 
 import ctypes
+import weakref
 from ctypes import wintypes
 
 from .gfx import Canvas, Font
@@ -75,6 +76,14 @@ def _declare() -> None:
         ("GdipCreateBitmapFromHBITMAP", [wintypes.HBITMAP, P, ctypes.POINTER(P)]),
         ("GdipSaveImageToFile", [P, wintypes.LPCWSTR, ctypes.POINTER(GUID), P]),
         ("GdipDisposeImage", [P]),
+        ("GdipCreateBitmapFromScan0", [I, I, I, I, P, ctypes.POINTER(P)]),
+        ("GdipCreateBitmapFromStream", [P, ctypes.POINTER(P)]),
+        ("GdipGetImageWidth", [P, ctypes.POINTER(U32)]),
+        ("GdipGetImageHeight", [P, ctypes.POINTER(U32)]),
+        ("GdipGetImageGraphicsContext", [P, ctypes.POINTER(P)]),
+        ("GdipSetInterpolationMode", [P, I]),
+        ("GdipSetCompositingMode", [P, I]),
+        ("GdipDrawImageRect", [P, P, F, F, F, F]),
     ]
     for name, args in sigs:
         fn = getattr(gdiplus, name)
@@ -355,6 +364,16 @@ class GdipCanvas(Canvas):
                                                    DI_NORMAL))
         return True
 
+    def bitmap(self, img, x, y, w, h, smooth=True):
+        bmp = rgba_bitmap(img)
+        if not bmp:
+            return
+        sc = self.scale
+        mode = INTERPOLATION_HQ_BICUBIC if smooth else INTERPOLATION_NEAREST
+        gdiplus.GdipSetInterpolationMode(self.g, mode)
+        gdiplus.GdipDrawImageRect(self.g, bmp, x * sc, y * sc, w * sc, h * sc)
+        gdiplus.GdipSetInterpolationMode(self.g, INTERPOLATION_DEFAULT)
+
     # ---------------------------------------------------------------- clip
 
     def push_clip(self, x, y, w, h):
@@ -370,6 +389,71 @@ class GdipCanvas(Canvas):
             gdiplus.GdipSetClipRect(self.g, x * s, y * s, w * s, h * s, 0)
         else:
             gdiplus.GdipResetClip(self.g)
+
+
+INTERPOLATION_DEFAULT = 0
+INTERPOLATION_NEAREST = 5
+INTERPOLATION_HQ_BICUBIC = 7
+PIXEL_FORMAT_32BPP_ARGB = 0x26200A
+
+
+def _bgra(data: bytes) -> bytearray:
+    """RGBA <-> BGRA (the same swap both ways)."""
+    out = bytearray(data)
+    out[0::4], out[2::4] = data[2::4], data[0::4]
+    return out
+
+
+def rgba_bitmap(img) -> int:
+    """A GDI+ bitmap of an :class:`~screentime.iconimage.Rgba`, made once and kept on the image."""
+    bmp = img.cache.get("gdip")
+    if bmp is None:
+        buf = ctypes.create_string_buffer(bytes(_bgra(img.data)), len(img.data))
+        handle = P()
+        if gdiplus.GdipCreateBitmapFromScan0(img.width, img.height, img.width * 4, PIXEL_FORMAT_32BPP_ARGB,
+                                             buf, ctypes.byref(handle)) != 0:
+            img.cache["gdip"] = 0
+            return 0
+        bmp = img.cache["gdip"] = handle.value
+        img.cache["gdip_buf"] = buf
+        weakref.finalize(img, gdiplus.GdipDisposeImage, P(bmp))
+    return bmp
+
+
+def decode_image(stream: int, longest: int):
+    """Read an image from an IStream (PNG, JPEG, BMP, GIF, ICO, TIFF) with GDI+, shrunk so its long
+    side is at most ``longest``. Returns an :class:`~screentime.iconimage.Rgba`, or None if GDI+
+    can't read it."""
+    from .iconimage import Rgba
+
+    src = P()
+    if gdiplus.GdipCreateBitmapFromStream(P(stream), ctypes.byref(src)) != 0 or not src.value:
+        return None
+    try:
+        w, h = ctypes.c_uint32(), ctypes.c_uint32()
+        gdiplus.GdipGetImageWidth(src, ctypes.byref(w))
+        gdiplus.GdipGetImageHeight(src, ctypes.byref(h))
+        if not w.value or not h.value:
+            return None
+        k = min(1.0, longest / max(w.value, h.value))
+        tw, th = max(1, round(w.value * k)), max(1, round(h.value * k))
+        buf = ctypes.create_string_buffer(tw * th * 4)
+        dst = P()
+        made = gdiplus.GdipCreateBitmapFromScan0(tw, th, tw * 4, PIXEL_FORMAT_32BPP_ARGB, buf,
+                                                 ctypes.byref(dst))
+        if made != 0:
+            return None
+        g = P()
+        ok = gdiplus.GdipGetImageGraphicsContext(dst, ctypes.byref(g)) == 0
+        if ok:
+            gdiplus.GdipSetInterpolationMode(g, INTERPOLATION_HQ_BICUBIC)
+            gdiplus.GdipSetPixelOffsetMode(g, PIXEL_OFFSET_HALF)
+            ok = gdiplus.GdipDrawImageRect(g, src, 0.0, 0.0, float(tw), float(th)) == 0
+            gdiplus.GdipDeleteGraphics(g)
+        gdiplus.GdipDisposeImage(dst)  # the pixels stay in buf
+        return Rgba(tw, th, bytes(_bgra(buf.raw))) if ok else None
+    finally:
+        gdiplus.GdipDisposeImage(src)
 
 
 class Surface:

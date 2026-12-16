@@ -26,7 +26,7 @@ from .tracker import (
     split_at_midnight,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 SEED_VERSION = 4
 """Bump when seed_categories.sql gains apps, so existing databases pick them up."""
 IMPLEMENTATION = "python"
@@ -65,8 +65,8 @@ class Storage:
     def _init_schema(self, folder: Path) -> None:
         self.conn.executescript((folder / "schema.sql").read_text(encoding="utf-8"))
         version = int(self.get_meta("schema_version") or 0)
-        if version in (1, 2):
-            # Versions 2 and 3 only added tables, which the script above has just created.
+        if version in (1, 2, 3):
+            # Versions 2, 3 and 4 only added tables, which the script above has just created.
             self._set_meta("schema_version", str(SCHEMA_VERSION))
             version = SCHEMA_VERSION
         if version != SCHEMA_VERSION:

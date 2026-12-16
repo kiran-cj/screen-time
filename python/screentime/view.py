@@ -16,6 +16,7 @@ from datetime import date, datetime, timedelta
 from typing import Protocol
 
 from . import __version__
+from . import iconimage as ii
 from . import updates as upd
 from .appnames import MAX_NAME
 from .gfx import Canvas, Font
@@ -37,6 +38,7 @@ from .uidata import (
     HOUR_MS,
     IDLE_NAME,
     PALETTE,
+    AppIcon,
     Category,
     EditError,
     UiData,
@@ -45,6 +47,7 @@ from .uidata import (
     week_start,
 )
 from .uidata import View as Snapshot
+from .winsize import SizeInfo
 
 CW, CH = 380, 496
 PAD = 8
@@ -67,7 +70,11 @@ CHART_BASE = CHART_TOP + CHART_H
 APP_ROW = 17
 
 HOVER_MS = 500
-HINT_IN_MS, HINT_HOLD_MS = 180, 4000
+HINT_IN_MS, HINT_HOLD_MS = 180, 2500
+HINT_GAP_MS = 10_000
+"""After a hint goes, the next one waits at least this long (CJ: 5 to 10 s)."""
+HINT_FIRST_MS = 5_000
+"""The first hint waits this long after the window opens."""
 HINT_MAX = 3
 DISCO_MS = 3000
 DISCO_FRAME_MS = 130
@@ -91,6 +98,11 @@ class Host(Protocol):
         """Ask the tracker to ``check``, ``install`` or ``cancel``, or say ``settings`` changed."""
     def can_install(self) -> bool: ...
     def open_url(self, url: str) -> None: ...
+    def window_size(self) -> SizeInfo: ...
+    def set_window_size(self, action: str) -> None:
+        """``bigger``, ``smaller`` or ``auto`` (see :mod:`screentime.winsize`)."""
+    def icons_changed(self, exe: str) -> None:
+        """A custom icon was set or removed: forget cached icons for ``exe``."""
 
 
 @dataclass
@@ -126,6 +138,58 @@ class CatMenu:
     hex_error: str = ""
     confirm: bool = False
     deletable: bool = True
+
+
+COMPACT_W, COMPACT_H = 220, 176
+FULL_W, FULL_H = 300, 236
+GROW_MS = 260
+PICK = 150
+"""Side of the image area in the icon panel."""
+
+
+@dataclass
+class IconPanel:
+    """The panel for an app's custom icon. Small ("Drop an image") until an image arrives, then it
+    grows, top-left corner fixed, into the full panel: crop, style, preview, rounded corners."""
+
+    exe: str
+    name: str
+    x: float = 0
+    y: float = 0
+    source: ii.Rgba | None = None
+    crop: ii.Crop | None = None
+    style: str = ii.SMOOTH
+    rounded: bool = False
+    error: str = ""
+    over: bool = False
+    """An image is being dragged over the window."""
+    has_custom: bool = False
+    """The app already has a custom icon (offers Reset to original)."""
+    grow_t0: float | None = None
+    crop_drag: tuple[str, float, float, ii.Crop] | None = None
+    """(handle, mouse x, mouse y, crop) when the drag started."""
+    geom: tuple[float, float, float] = (0.0, 0.0, 1.0)
+    """Where the image was last painted: (x, y, logical px per source px)."""
+    _icon: tuple | None = None
+    _sized: dict = field(default_factory=dict)
+
+    @property
+    def full(self) -> bool:
+        return self.source is not None
+
+    def icon(self) -> ii.Rgba:
+        """The finished icon (64 px) for the current choices, made again only when they change."""
+        key = (id(self.source), self.crop, self.style, self.rounded)
+        if self._icon is None or self._icon[0] != key:
+            self._icon = (key, ii.make_icon(self.source, self.crop, self.style, self.rounded))
+            self._sized = {}
+        return self._icon[1]
+
+    def sized(self, px: int) -> ii.Rgba:
+        icon = self.icon()
+        if px not in self._sized:
+            self._sized[px] = ii.at_size(icon, px, self.style)
+        return self._sized[px]
 
 
 @dataclass
@@ -243,7 +307,9 @@ class ScreenTimeView:
         self.filter: str | None = None
         self.expanded = False
         self.scroll = 0
-        self.menu: AppMenu | CatMenu | None = None
+        self.menu: AppMenu | CatMenu | IconPanel | None = None
+        self.drop_row: str | None = None
+        """The app row an image is being dragged over."""
         self.drag: Drag | None = None
         self._pending_pause: bool | None = None
 
@@ -257,6 +323,7 @@ class ScreenTimeView:
         self._cat_seed = 0
         self._hint_t0: float | None = None
         self._hint_count = 0
+        self._hint_end: float | None = self.clock() - HINT_GAP_MS + HINT_FIRST_MS
         self._hint_app: str | None = None
         self._sweep = SweepDetector()
         self._disco_t0: float | None = None
@@ -338,13 +405,15 @@ class ScreenTimeView:
     def animating(self) -> bool:
         now = self.clock()
         return (self._bar_anim.running(now) or self._cat_anim.running(now) or self._seg_anim.running(now)
-                or self._hint_t0 is not None or self._disco_t0 is not None)
+                or self._hint_t0 is not None or self._disco_t0 is not None
+                or (isinstance(self.menu, IconPanel) and self.menu.grow_t0 is not None))
 
     def tick(self) -> bool:
         """Advance time-based effects; returns whether another frame is needed."""
         now = self.clock()
         if self._hint_t0 is not None and now - self._hint_t0 > 2 * HINT_IN_MS + HINT_HOLD_MS:
             self._hint_t0 = None
+            self._hint_end = now
         if self._disco_t0 is not None and now - self._disco_t0 > DISCO_MS:
             self._disco_t0 = None
             self._start_cat_anim()
@@ -396,6 +465,8 @@ class ScreenTimeView:
             self._hit(("menu-outside",), 0, 0, CW, CH)
             if isinstance(self.menu, AppMenu):
                 self._paint_app_menu(c, self.menu)
+            elif isinstance(self.menu, IconPanel):
+                self._paint_icon_panel(c, self.menu)
             else:
                 self._paint_cat_menu(c, self.menu)
 
@@ -704,7 +775,7 @@ class ScreenTimeView:
         shown = apps[self.scroll: self.scroll + self.rows_fit + (1 if self.expanded else 0)]
         colors = self.colors()
         cats = {cat.name for cat in self.cats}
-        menu_exe = self.menu.exe if isinstance(self.menu, AppMenu) else None
+        menu_exe = self.menu.exe if isinstance(self.menu, (AppMenu, IconPanel)) else None
         c.push_clip(0, top, CW, self.rows_fit * APP_ROW)
         for k, app in enumerate(shown):
             ry = top + k * APP_ROW
@@ -714,6 +785,8 @@ class ScreenTimeView:
             hl = (self.hover == key and self.menu is None and self.drag is None) or app.exe == menu_exe
             if hl:
                 c.rect(PAD - 4, ry, CW - 2 * PAD + 8, APP_ROW, t.off, radius=6)
+            if app.exe == self.drop_row:
+                c.frame(PAD - 4, ry, CW - 2 * PAD + 8, APP_ROW, t.acc, radius=6, width=1.5)
             dim = app.uncategorised or app.category not in cats
             if not dim:
                 c.rect(PAD - 2 if hl else PAD - 6, ry + 4, 3, APP_ROW - 8, colors.get(app.category, t.bar),
@@ -807,15 +880,23 @@ class ScreenTimeView:
         x, y, w = m.x + 4, m.y + 4, m.w - 8
         # The app's name: grey, brightens under the mouse; type to replace it, Enter to save.
         key = ("am-name",)
-        self._hit(key, x, y, w, 20)
+        nw = w - 24
+        self._hit(key, x, y, nw, 20)
         text = m.name_field.text
         if text:
-            c.text(x + 6, y, w - 12, 20, text, F_UI, t.t1)
+            c.text(x + 6, y, nw - 10, 20, text, F_UI, t.t1)
         else:
             color = t.t2 if self.hover == key or m.focus else t.t3
-            c.text(x + 6, y, w - 12, 20, m.name, F_UI, color)
+            c.text(x + 6, y, nw - 10, 20, m.name, F_UI, color)
+        # The app's icon at the right end: click it (or drop / paste an image) for the icon panel.
+        ikey = ("am-icon",)
+        self._hit(ikey, x + w - 22, y + 1, 20, 18)
+        if self.hover == ikey:
+            c.rect(x + w - 22, y + 1, 20, 18, t.off, radius=5)
+        if not c.icon(m.exe, x + w - 20, y + 2, 16):
+            c.frame(x + w - 18, y + 5, 10, 10, t.t3, radius=2)
         if m.focus:
-            cx = x + 6 + min(w - 12, c.measure(text[: m.name_field.caret], F_UI))
+            cx = x + 6 + min(nw - 10, c.measure(text[: m.name_field.caret], F_UI))
             c.line(cx + 0.5, y + 4, cx + 0.5, y + 16, t.t1, 1)
         y += 20
         c.line(x + 2, y + 3.5, x + w - 2, y + 3.5, t.line, 1)
@@ -838,6 +919,106 @@ class ScreenTimeView:
             c.rect(x, y, w, 18, t.off, radius=5)
         c.frame(x + 6, y + 5, 8, 8, t.t3, radius=2)
         c.text(x + 20, y, w - 24, 18, "New category…", F_UI, t.t1)
+
+    # ------------------------------------------------------------ icon panel
+
+    def _grow(self, p: IconPanel) -> float:
+        """0 -> 1 while the panel grows; 1 once it is full size."""
+        if not p.full:
+            return 0.0
+        if p.grow_t0 is None:
+            return 1.0
+        k = (self.clock() - p.grow_t0) / GROW_MS
+        if k >= 1:
+            p.grow_t0 = None
+            return 1.0
+        return ease_out(max(0.0, k))
+
+    def _paint_icon_panel(self, c: Canvas, p: IconPanel) -> None:
+        t = self.theme
+        g = self._grow(p)
+        w, h = lerp(COMPACT_W, FULL_W, g), lerp(COMPACT_H, FULL_H, g)
+        x, y = p.x, p.y
+        self._popup(c, x, y, w, h)
+        self._hit(("menu-bg",), x, y, w, h)
+        if not c.icon(p.exe, x + 10, y + 7, 14):
+            c.frame(x + 12, y + 9, 10, 10, t.t3, radius=2)
+        c.text(x + 30, y + 4, w - 40, 20, f"Icon for {p.name}", F_UI, t.t1)
+        foot = y + h - 26
+        if not p.full:
+            bx, by, bw, bh = x + 12, y + 32, w - 24, 112
+            self._hit(("ip-box",), bx, by, bw, bh)
+            c.rect(bx, by, bw, bh, t.bg, radius=8)
+            col = t.red if p.error else (t.acc if p.over else t.t3)
+            c.line(bx + 6, by + 0.5, bx + bw - 6, by + 0.5, col, 1, dash=(4, 3))
+            c.line(bx + 6, by + bh - 0.5, bx + bw - 6, by + bh - 0.5, col, 1, dash=(4, 3))
+            c.line(bx + 0.5, by + 6, bx + 0.5, by + bh - 6, col, 1, dash=(4, 3))
+            c.line(bx + bw - 0.5, by + 6, bx + bw - 0.5, by + bh - 6, col, 1, dash=(4, 3))
+            c.text(bx, by + 36, bw, 18, "Drop an image", F_UI, t.acc if p.over else t.t2, "c")
+            c.text(bx, by + 62, bw, 14, "PNG, JPG, BMP, GIF or ICO", F_SMALL, t.t3, "c")
+            c.text(bx, by + 76, bw, 14, "Up to 20 MB", F_SMALL, t.t3, "c")
+            if p.error:
+                c.text(x + 12, foot, w - 90, 20, p.error, F_SMALL, t.red)
+            self._button(c, ("ip-cancel",), x + w - 70, foot, 60, 20)
+            c.text(x + w - 70, foot, 60, 20, "Cancel", F_UI, t.t2, "c")
+            return
+        # The image, scaled to fit the pick area, growing out of the drop box.
+        src = p.source
+        k = PICK / max(src.width, src.height)
+        iw, ih = src.width * k, src.height * k
+        ax, ay = lerp(x + 12 + (COMPACT_W - 24 - PICK * 0.6) / 2, x + 10, g), lerp(y + 32 + 10, y + 30, g)
+        size = lerp(0.6, 1.0, g)
+        ox, oy = ax + (PICK - iw) / 2 * size, ay + (PICK - ih) / 2 * size
+        c.rect(ax, ay, PICK * size, PICK * size, t.bg, radius=4)
+        c.bitmap(src, ox, oy, iw * size, ih * size)
+        p.geom = (ox, oy, k)
+        if g < 1:
+            return
+        # Crop square: darken outside, white frame, corner handles.
+        cr = p.crop
+        sx, sy, ss = ox + cr.x * k, oy + cr.y * k, cr.side * k
+        for rx, ry, rw, rh in ((ox, oy, iw, sy - oy), (ox, sy + ss, iw, oy + ih - sy - ss),
+                               (ox, sy, sx - ox, ss), (sx + ss, sy, ox + iw - sx - ss, ss)):
+            if rw > 0.1 and rh > 0.1:
+                c.rect(rx, ry, rw, rh, "#000000", alpha=0.45)
+        self._hit(("ip-crop", "move"), sx, sy, ss, ss)
+        c.frame(sx, sy, ss, ss, "#FFFFFF", width=1.3)
+        corners = (("nw", sx, sy), ("ne", sx + ss, sy), ("sw", sx, sy + ss), ("se", sx + ss, sy + ss))
+        for name, hx, hy in corners:
+            self._hit(("ip-crop", name), hx - 6, hy - 6, 12, 12)
+            c.rect(hx - 3, hy - 3, 6, 6, "#FFFFFF")
+        c.text(x + 10, y + 30 + PICK + 4, PICK, 14, "Drag the square to crop", F_SMALL, t.t3)
+        # Right column.
+        px = x + 172
+        c.text(px, y + 30, 120, 14, "Style", F_SMALL, t.t3)
+        c.rect(px, y + 46, 116, 18, t.seg, radius=8)
+        sel = 0 if p.style == ii.SMOOTH else 1
+        c.rect(px + 1 + sel * 57, y + 47, 57, 16, t.seg_on, radius=7)
+        for i, (style, label) in enumerate(((ii.SMOOTH, "Smooth"), (ii.PIXEL, "Pixel"))):
+            self._hit(("ip-style", style), px + 1 + i * 57, y + 46, 57, 18)
+            c.text(px + 1 + i * 57, y + 46, 57, 18, label, F_SMALL, t.seg_on_text if i == sel else t.t2, "c")
+        c.text(px, y + 74, 120, 14, "Preview", F_SMALL, t.t3)
+        for size_, dx in ((16, 0), (24, 24), (32, 56)):
+            img = p.sized(max(1, round(size_ * c.scale)))
+            c.bitmap(img, px + dx, y + 92 + (32 - size_) / 2, size_, size_, smooth=False)
+        ty = y + 132
+        self._hit(("ip-round",), px - 2, ty, 120, 18)
+        if p.rounded:
+            c.rect(px, ty + 3, 12, 12, t.acc, radius=3)
+            c.polyline([(px + 3, ty + 9), (px + 5.2, ty + 11.5), (px + 9.5, ty + 6)], t.bg, 1.6)
+        else:
+            c.frame(px, ty + 3, 12, 12, t.t3 if self.hover != ("ip-round",) else t.t2, radius=3)
+        c.text(px + 18, ty, 100, 18, "Rounded corners", F_SMALL, t.t1)
+        if p.has_custom:
+            rw = c.measure("Reset to original", F_SMALL) + 8
+            self._button(c, ("ip-reset",), px - 4, y + 158, rw, 18)
+            c.text(px - 4, y + 158, rw, 18, "Reset to original", F_SMALL, t.acc, "c")
+        if p.error:
+            c.text(x + 12, foot, w - 150, 20, p.error, F_SMALL, t.red)
+        self._button(c, ("ip-cancel",), x + w - 128, foot, 56, 20)
+        c.text(x + w - 128, foot, 56, 20, "Cancel", F_UI, t.t2, "c")
+        self._button(c, ("ip-apply",), x + w - 68, foot, 58, 20)
+        c.text(x + w - 68, foot, 58, 20, "Apply", F_UI, t.acc, "c")
 
     def _cat_menu_height(self, m: CatMenu) -> float:
         if m.confirm:
@@ -931,13 +1112,15 @@ class ScreenTimeView:
         c.text(PAD, 40, 200, 12, "GENERAL", F_HEAD, t.t3)
 
         y = 54
-        rows = ("Theme", "Start with Windows", "Pause tracking")
+        rows = ("Theme", "Window size", "Start with Windows", "Pause tracking")
         running = self.host.tracker_running()
         for k, label in enumerate(rows):
-            c.text(PAD, y, 200, 30, label, F_UI, t.t1 if (k < 2 or running) else t.t3)
+            c.text(PAD, y, 200, 30, label, F_UI, t.t1 if (k < 3 or running) else t.t3)
             if k == 0:
                 self._theme_toggle(c, y + 6)
             elif k == 1:
+                self._size_row(c, y + 6)
+            elif k == 2:
                 self._switch(c, ("autostart",), y + 6, self.host.autostart_enabled(), True)
             else:
                 paused = self.paused if self._pending_pause is None else self._pending_pause
@@ -1037,6 +1220,34 @@ class ScreenTimeView:
             c.text(bx, y, w, 18, label, F_UI, color, "c")
             bx += w
 
+    def _size_row(self, c: Canvas, y: float) -> None:
+        """Window size: [Auto]  150%  [− | +]. Auto looks selected like Dark/Light while it's on."""
+        t = self.theme
+        size = self.host.window_size()
+        bw = 22
+        x = RIGHT - (bw * 2 + 2)
+        c.rect(x, y, bw * 2 + 2, 18, t.seg, radius=8)
+        for i, (label, action, enabled) in enumerate((("\u2212", "smaller", size.can_smaller),
+                                                      ("+", "bigger", size.can_bigger))):
+            bx = x + 1 + i * (bw + 1)
+            if enabled:
+                self._button(c, ("size", action), bx, y, bw, 18, radius=8)
+            c.text(bx, y, bw, 18, label, F_UI, t.t1 if enabled else t.t3, "c")
+        c.line(x + bw + 1.5, y + 4, x + bw + 1.5, y + 14, t.line, 1)
+        val = f"{size.percent}%"
+        vw = c.measure("400%", F_UI) + 8
+        c.text(x - vw - 4, y, vw, 18, val, F_UI, t.t1, "r")
+        aw = c.measure("Auto", F_UI) + 24
+        ax = x - vw - aw - 8
+        c.rect(ax, y, aw, 18, t.seg, radius=8)
+        if size.auto:
+            c.rect(ax + 1, y + 1, aw - 2, 16, t.seg_on, radius=7)
+            c.text(ax, y, aw, 18, "Auto", F_UI, t.seg_on_text, "c")
+        else:
+            key = ("size", "auto")
+            self._hit(key, ax, y, aw, 18)
+            c.text(ax, y, aw, 18, "Auto", F_UI, t.t1 if self.hover == key else t.t2, "c")
+
     def _switch(self, c: Canvas, key: tuple, y: float, on: bool, enabled: bool) -> None:
         t = self.theme
         x = RIGHT - 30
@@ -1053,6 +1264,11 @@ class ScreenTimeView:
 
     def mouse_move(self, x: float, y: float) -> None:
         self.mouse = (x, y)
+        p = self.menu
+        if isinstance(p, IconPanel) and p.crop_drag is not None:
+            self._drag_crop(p, x, y)
+            self.host.invalidate()
+            return
         if self.drag is not None:
             if not self.drag.active and abs(y - self.drag.y0) > 4:
                 self.drag.active = True
@@ -1072,7 +1288,10 @@ class ScreenTimeView:
             self._disco_seed = self.rng.randrange(1 << 30)
             self.host.invalidate()
         if self.menu is not None:
-            self.host.set_cursor("ibeam" if key in (("cm-name",), ("cm-hex",), ("am-name",)) else "arrow")
+            if key is not None and key[0] == "ip-crop":
+                self.host.set_cursor("move")
+            else:
+                self.host.set_cursor("ibeam" if key in (("cm-name",), ("cm-hex",), ("am-name",)) else "arrow")
 
     def mouse_leave(self) -> None:
         self.mouse = None
@@ -1096,11 +1315,15 @@ class ScreenTimeView:
             self.host.invalidate()
 
     def _maybe_hint(self) -> None:
+        now = self.clock()
+        if self._hint_end is not None and now - self._hint_end < HINT_GAP_MS:
+            return
         if self._hint_t0 is None and self._hint_count < HINT_MAX:
             self._hint_count += 1
-            self._hint_t0 = self.clock()
+            self._hint_t0 = now
 
     def mouse_down(self, x: float, y: float, button: str = "left") -> None:
+        self.mouse = (x, y)
         key = self.hit_test(x, y)
         if self.menu is not None:
             if key is None or key[0] == "menu-outside":
@@ -1160,6 +1383,8 @@ class ScreenTimeView:
             self.host.update_request("settings")
         elif kind == "theme":
             self.set_theme(key[1])
+        elif kind == "size":
+            self.host.set_window_size(key[1])
         elif kind == "autostart":
             self.host.set_autostart(not self.host.autostart_enabled())
         elif kind == "pause":
@@ -1173,6 +1398,11 @@ class ScreenTimeView:
         return self.CAT_TOP + names.index(name) * self._row_h()
 
     def mouse_up(self, x: float, y: float, button: str = "left") -> None:
+        p = self.menu
+        if isinstance(p, IconPanel) and p.crop_drag is not None:
+            p.crop_drag = None
+            self.host.invalidate()
+            return
         drag, self.drag = self.drag, None
         if drag is None:
             return
@@ -1198,6 +1428,12 @@ class ScreenTimeView:
     def key(self, name: str) -> None:
         """Keys by name: esc, enter, back, delete, left, right, home, end."""
         m = self.menu
+        if isinstance(m, IconPanel):
+            if name == "esc":
+                self.close_menu()
+            elif name == "enter" and m.full:
+                self._apply_icon(m)
+            return
         if isinstance(m, AppMenu) and m.focus:
             f = m.name_field
             if name == "enter":
@@ -1324,6 +1560,136 @@ class ScreenTimeView:
         self._set_hover(None, None)
         self.host.invalidate()
 
+    def open_icon_panel(self, exe: str, x: float, y: float, image: ii.Rgba | None = None) -> IconPanel:
+        """The icon panel for ``exe``, its top-left placed so the full-size panel fits the window."""
+        app = next((a for a in self.snap.apps if a.exe == exe), None)
+        p = IconPanel(exe, app.name if app else exe)
+        p.x = max(4, min(x, CW - 4 - FULL_W))
+        p.y = max(4, min(y, CH - 4 - FULL_H))
+        saved = self.data.app_icon(exe)
+        if saved is not None:
+            p.has_custom = True
+            p.style = saved.style if saved.style in (ii.SMOOTH, ii.PIXEL) else ii.SMOOTH
+            p.rounded = saved.rounded
+            if saved.source and image is None:
+                try:
+                    p.source = ii.decode_png(saved.source)
+                except (ValueError, OSError):
+                    p.source = None
+                if p.source is not None:
+                    p.crop = ii.clamp_crop(p.source, ii.Crop.parse(saved.crop) or ii.default_crop(p.source))
+        self.menu = p
+        self._set_hover(None, None)
+        if image is not None:
+            self._take_image(p, image)
+        self.host.invalidate()
+        return p
+
+    def _take_image(self, p: IconPanel, image: ii.Rgba) -> None:
+        grow = not p.full
+        p.source = ii.fit_source(image)
+        p.crop = ii.default_crop(p.source)
+        p.error = ""
+        p.over = False
+        if grow:
+            p.grow_t0 = self.clock()
+
+    def _apply_icon(self, p: IconPanel) -> None:
+        if not p.full:
+            return
+        self.data.set_app_icon(AppIcon(p.exe, ii.encode_png(p.icon()), ii.encode_png(p.source), p.crop.text(),
+                                       p.style, p.rounded))
+        self.host.icons_changed(p.exe)
+        self.close_menu()
+        self.reload()
+
+    def _drag_crop(self, p: IconPanel, mx: float, my: float) -> None:
+        handle, x0, y0, c0 = p.crop_drag
+        k = p.geom[2] or 1.0
+        dx, dy = (mx - x0) / k, (my - y0) / k
+        W, H = p.source.width, p.source.height
+        if handle == "move":
+            p.crop = ii.clamp_crop(p.source, ii.Crop(round(c0.x + dx), round(c0.y + dy), c0.side))
+            return
+        # A corner: the opposite corner stays put and the square keeps its shape.
+        right, bottom = c0.x + c0.side, c0.y + c0.side
+        grow = {"se": max(dx, dy), "nw": max(-dx, -dy), "ne": max(dx, -dy), "sw": max(-dx, dy)}[handle]
+        if handle == "se":
+            room = min(W - c0.x, H - c0.y)
+        elif handle == "nw":
+            room = min(right, bottom)
+        elif handle == "ne":
+            room = min(W - c0.x, bottom)
+        else:
+            room = min(right, H - c0.y)
+        side = round(max(min(8, room), min(room, c0.side + grow)))
+        x = c0.x if handle in ("se", "ne") else right - side
+        y = c0.y if handle in ("se", "sw") else bottom - side
+        p.crop = ii.Crop(x, y, side)
+
+    # Images from outside: the window decodes dropped files and pasted images and hands them here.
+
+    def wants_image(self) -> bool:
+        """Whether Ctrl+V should look for an image (an app menu or the icon panel is open)."""
+        return isinstance(self.menu, (AppMenu, IconPanel))
+
+    def _drop_app(self, x: float | None, y: float | None) -> str | None:
+        """The app a drop at (x, y) is for."""
+        m = self.menu
+        if isinstance(m, (AppMenu, IconPanel)):
+            return m.exe
+        if m is None and self.page == "main" and x is not None:
+            key = self.hit_test(x, y)
+            if key is not None and key[0] == "app":
+                return key[1]
+        return None
+
+    def drag_over(self, x: float, y: float) -> bool:
+        """An image is being dragged over (x, y): highlight where it would go; True if it can."""
+        exe = self._drop_app(x, y)
+        p = self.menu
+        over = isinstance(p, IconPanel)
+        if over and not p.over:
+            p.over = True
+            self.host.invalidate()
+        if not over and self.drop_row != exe:
+            self.drop_row = exe
+            self.host.invalidate()
+        return exe is not None
+
+    def drag_leave(self) -> None:
+        if isinstance(self.menu, IconPanel):
+            self.menu.over = False
+        self.drop_row = None
+        self.host.invalidate()
+
+    def receive_image(self, result: ii.Rgba | str, x: float | None = None, y: float | None = None) -> bool:
+        """An image dropped at (x, y), or pasted when (x, y) is None; or an error message for one we
+        could not take. Returns whether it went anywhere."""
+        exe = self._drop_app(x, y)
+        self.drop_row = None
+        if exe is None:
+            return False
+        p = self.menu
+        if not isinstance(p, IconPanel):
+            if isinstance(p, AppMenu):
+                px, py = p.x, p.y
+            else:
+                px, py = PAD, (y if y is not None else 40) - 10
+            p = self.open_icon_panel(exe, px, py)
+        p.over = False
+        if isinstance(result, str):
+            p.error = result
+        else:
+            self._take_image(p, result)
+        self.host.invalidate()
+        return True
+
+    def paste_text(self, text: str) -> None:
+        """Ctrl+V with text on the clipboard: into the field being typed in."""
+        for ch in " ".join(text.split()):
+            self.char(ch)
+
     def close_menu(self) -> None:
         self.menu = None
         self.host.set_cursor("arrow")
@@ -1341,6 +1707,25 @@ class ScreenTimeView:
                 self.reload()
             elif kind == "am-new":
                 self.open_cat_menu(None, m.x - 2, m.y - 2, exe=m.exe)
+            elif kind == "am-icon":
+                self.open_icon_panel(m.exe, m.x, m.y)
+            return
+        if isinstance(m, IconPanel):
+            if kind == "ip-cancel":
+                self.close_menu()
+            elif kind == "ip-apply":
+                self._apply_icon(m)
+            elif kind == "ip-reset":
+                self.data.clear_app_icon(m.exe)
+                self.host.icons_changed(m.exe)
+                self.close_menu()
+                self.reload()
+            elif kind == "ip-style":
+                m.style = key[1]
+            elif kind == "ip-round":
+                m.rounded = not m.rounded
+            elif kind == "ip-crop" and self.mouse is not None:
+                m.crop_drag = (key[1], self.mouse[0], self.mouse[1], m.crop)
             return
         if kind == "cm-name":
             m.focus = "name"

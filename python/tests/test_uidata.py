@@ -169,7 +169,7 @@ def test_schema_v1_database_is_upgraded(tmp_path):
     conn.commit()
     conn.close()
     s = Storage(path)
-    assert s.get_meta("schema_version") == "3"
+    assert s.get_meta("schema_version") == "4"
     s.close()
 
 
@@ -179,3 +179,24 @@ def test_helpers():
     assert normalise_hex(" #a1b2c3 ") == "#A1B2C3"
     with pytest.raises(EditError):
         normalise_hex("#12345")
+
+
+def test_custom_icons_saved_replaced_and_cleared(tmp_path):
+    import sqlite3
+
+    from screentime.uidata import AppIcon
+
+    s = Storage(tmp_path / "i.db")
+    data = UiData(s.conn)
+    assert data.app_icon("code.exe") is None
+    data.set_app_icon(AppIcon("code.exe", b"png1", b"src", "0,0,10", "smooth", False))
+    data.set_app_icon(AppIcon("code.exe", b"png2", None, None, "pixel", True))
+    got = data.app_icon("code.exe")
+    assert (got.icon, got.source, got.style, got.rounded) == (b"png2", None, "pixel", True)
+    assert data.custom_icon_exes() == {"code.exe"}
+    data.clear_app_icon("code.exe")
+    assert data.app_icon("code.exe") is None
+    s.close()
+    # A database from before custom icons (no table) simply has none.
+    bare = UiData(sqlite3.connect(":memory:"))
+    assert bare.app_icon("code.exe") is None and bare.custom_icon_exes() == set()

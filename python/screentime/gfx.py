@@ -58,6 +58,10 @@ class Canvas:
         """Draw the app icon for ``key``; False if there is none."""
         return False
 
+    def bitmap(self, img, x, y, w, h, smooth=True) -> None:
+        """Draw an :class:`screentime.iconimage.Rgba` stretched to the box; ``smooth`` False keeps
+        hard pixel edges."""
+
     def push_clip(self, x, y, w, h) -> None:
         raise NotImplementedError
 
@@ -135,11 +139,19 @@ class PilCanvas(Canvas):
         x0, y0, x1, y1 = self._s(x, y, x + w, y + h)
         r = min(radius * self.scale, (x1 - x0) / 2, (y1 - y0) / 2)
         fill = _rgba(color, alpha)
+        draw, layer = self._draw, None
+        if alpha < 1:
+            # ImageDraw replaces RGBA pixels rather than blending, so draw translucent fills on a
+            # layer and composite it.
+            layer = self._Image.new("RGBA", self._target.size, (0, 0, 0, 0))
+            draw = self._ImageDraw.Draw(layer, "RGBA")
         if r < 0.5:
-            self._draw.rectangle([x0, y0, x1 - 1, y1 - 1], fill=fill)
+            draw.rectangle([x0, y0, x1 - 1, y1 - 1], fill=fill)
         else:
             corners = (True, True, False, False) if top_only else None
-            self._draw.rounded_rectangle([x0, y0, x1 - 1, y1 - 1], radius=r, fill=fill, corners=corners)
+            draw.rounded_rectangle([x0, y0, x1 - 1, y1 - 1], radius=r, fill=fill, corners=corners)
+        if layer is not None:
+            self._target.alpha_composite(layer)
 
     def frame(self, x, y, w, h, color, radius=0.0, width=1.0, alpha=1.0):
         x0, y0, x1, y1 = self._s(x, y, x + w, y + h)
@@ -213,6 +225,15 @@ class PilCanvas(Canvas):
         img = img.resize((px, px), self._Image.LANCZOS)
         self._target.alpha_composite(img, (round(x * self.scale), round(y * self.scale)))
         return True
+
+    def bitmap(self, img, x, y, w, h, smooth=True):
+        pil = img.cache.get("pil")
+        if pil is None:
+            pil = img.cache["pil"] = self._Image.frombytes("RGBA", (img.width, img.height), img.data)
+        size = (max(1, round(w * self.scale)), max(1, round(h * self.scale)))
+        if size != pil.size:
+            pil = pil.resize(size, self._Image.LANCZOS if smooth else self._Image.NEAREST)
+        self._target.alpha_composite(pil, (round(x * self.scale), round(y * self.scale)))
 
     # ---------------------------------------------------------------- clip
 
