@@ -384,3 +384,17 @@ def test_pillow_render(env, tmp_path):
     view, _, _ = env
     render(view, tmp_path / "day.png", scale=1)
     assert (tmp_path / "day.png").stat().st_size > 1000
+
+
+def test_window_size_row(env):
+    view, host, _ = env
+    click(view, ("settings",))
+    texts = paint(view)
+    assert "Window size" in texts and "Auto" in texts and "100%" in texts
+    keys = [k for k, _ in view._hits]
+    assert ("size", "auto") not in keys and ("size", "smaller") not in keys  # Auto on; 100% is the floor
+    click(view, ("size", "bigger"))
+    assert "125%" in paint(view) and ("size", "auto") in [k for k, _ in view._hits]
+    click(view, ("size", "smaller"))
+    click(view, ("size", "auto"))
+    assert host.window_size().auto and host.window_size().percent == 100

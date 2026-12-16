@@ -137,6 +137,8 @@ def test_window_opens_handles_input_and_closes(tmp_path, caplog):
             (WM_LBUTTONDOWN, 0, lp(270, 18)),  # Week
             (WM_LBUTTONUP, 0, lp(270, 18)),
             (WM_MOUSEWHEEL, (-120 & 0xFFFF) << 16, 0),
+            (WM_MOUSEWHEEL, (120 << 16) | 0x8, 0),  # Ctrl + scroll: bigger, if it fits
+            (WM_MOUSEWHEEL, ((-120 & 0xFFFF) << 16) | 0x8, 0),  # and back
             (WM_KEYDOWN, 0x25, 0),  # previous week
             (WM_LBUTTONDOWN, 0, lp(340, 484)),  # Settings
             (WM_LBUTTONUP, 0, lp(340, 484)),

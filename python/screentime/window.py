@@ -21,7 +21,7 @@ from ctypes import wintypes
 from datetime import date, datetime
 from pathlib import Path
 
-from . import gfx_win, icon_win, launch, updates
+from . import gfx_win, icon_win, launch, updates, winsize
 from .platform_win import FLUSH_MESSAGE, PAUSE_MESSAGE, UPDATE_MESSAGE, UPDATE_REQUESTS, last_input_utc
 from .storage import Storage
 from .ui_logic import Theme
@@ -55,11 +55,17 @@ WM_KEYDOWN, WM_CHAR, WM_TIMER = 0x0100, 0x0102, 0x0113
 WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0200, 0x0201, 0x0202
 WM_RBUTTONDOWN, WM_MOUSEWHEEL = 0x0204, 0x020A
 WM_MOUSELEAVE, WM_DPICHANGED = 0x02A3, 0x02E0
+WM_DISPLAYCHANGE, WM_SETTINGCHANGE = 0x007E, 0x001A
+WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE = 0x0231, 0x0232
+SPI_SETWORKAREA = 0x002F
+MK_CONTROL, VK_CONTROL, VK_MENU = 0x0008, 0x11, 0x12
+ZOOM_KEYS = {0xBB: "bigger", 0x6B: "bigger", 0xBD: "smaller", 0x6D: "smaller", 0x30: "auto", 0x60: "auto"}
+"""Ctrl + these: = and numpad +, - and numpad -, 0 and numpad 0."""
 HTCLIENT = 1
 SW_SHOW, SW_RESTORE = 5, 9
 SRCCOPY = 0x00CC0020
 TME_LEAVE = 0x2
-MONITOR_DEFAULTTONULL = 0
+MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTONEAREST = 0, 2
 SWP_NOZORDER, SWP_NOACTIVATE = 0x0004, 0x0010
 ERROR_ALREADY_EXISTS = 183
 ERROR_CLASS_ALREADY_EXISTS = 1410
@@ -96,6 +102,11 @@ class TRACKMOUSEEVENT(ctypes.Structure):
                 ("dwHoverTime", wintypes.DWORD)]
 
 
+class MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD), ("szDevice", wintypes.WCHAR * 32)]
+
+
 def _declare() -> None:
     H, U, D, B, I = wintypes.HANDLE, wintypes.UINT, wintypes.DWORD, wintypes.BOOL, ctypes.c_int  # noqa: E741
     HW = wintypes.HWND
@@ -130,6 +141,10 @@ def _declare() -> None:
         (user32.SetWindowPos, [HW, HW, I, I, I, I, U], B),
         (user32.AdjustWindowRectEx, [ctypes.POINTER(wintypes.RECT), D, B, D], B),
         (user32.MonitorFromPoint, [wintypes.POINT, D], H),
+        (user32.MonitorFromWindow, [HW, D], H),
+        (user32.MonitorFromRect, [ctypes.POINTER(wintypes.RECT), D], H),
+        (user32.GetMonitorInfoW, [H, ctypes.POINTER(MONITORINFOEXW)], B),
+        (user32.GetKeyState, [I], ctypes.c_short),
         (kernel32.GetModuleHandleW, [wintypes.LPCWSTR], wintypes.HMODULE),
         (kernel32.CreateMutexW, [wintypes.LPVOID, B, wintypes.LPCWSTR], H),
         (shell32.SHDefExtractIconW, [wintypes.LPCWSTR, I, U, ctypes.POINTER(wintypes.HICON),
@@ -218,6 +233,7 @@ class ScreenTimeWindow:
         self.update_msg = user32.RegisterWindowMessageW(UPDATE_MESSAGE)
         self._update_file = updates.state_path(self.db)
         self._update_mtime = self._mtime()
+        self._moving = False
         self.view = ScreenTimeView(self.data, self)
 
     # ------------------------------------------------------------ host API
@@ -284,6 +300,13 @@ class ScreenTimeWindow:
         if url.startswith("https://"):
             os.startfile(url)  # noqa: S606 - opens the default browser
 
+    def window_size(self) -> winsize.SizeInfo:
+        return winsize.info(self.data, self._screen(), CW, CH)
+
+    def set_window_size(self, action: str) -> None:
+        if winsize.change(self.data, self._screen(), CW, CH, action):
+            self._apply_size()
+
     def _mtime(self) -> float:
         try:
             return self._update_file.stat().st_mtime
@@ -326,7 +349,7 @@ class ScreenTimeWindow:
             raise ctypes.WinError(ctypes.get_last_error())
         user32.SendMessageW(self.hwnd, WM_SETICON, ICON_BIG, self._icon_big)
         user32.SendMessageW(self.hwnd, WM_SETICON, ICON_SMALL, self._icon_small)
-        self._apply_dpi(self._window_dpi())
+        self._apply_size()
         self._apply_caption(self.view.theme)
 
         self._fill_app_names()
@@ -384,29 +407,73 @@ class ScreenTimeWindow:
         fn = getattr(user32, "GetDpiForWindow", None)
         return (fn(self.hwnd) if fn is not None else 96) or 96
 
-    def _apply_dpi(self, dpi: int, suggested: wintypes.RECT | None = None) -> None:
-        self.scale = dpi / 96
-        if self.fonts:
-            self.fonts.close()
-        if self.surface:
-            self.surface.close()
-            self.surface = None
-        self.fonts = gfx_win.Fonts(self.scale)
-        self.icons._cache.clear()
-        rc = wintypes.RECT(0, 0, round(CW * self.scale), round(CH * self.scale))
+    def _monitor_info(self, monitor=None) -> MONITORINFOEXW:
+        mi = MONITORINFOEXW()
+        mi.cbSize = ctypes.sizeof(MONITORINFOEXW)
+        mon = monitor or user32.MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST)
+        if not mon or not user32.GetMonitorInfoW(mon, ctypes.byref(mi)):
+            # No monitor to ask: act like a plain 1080p screen.
+            mi.rcMonitor = mi.rcWork = wintypes.RECT(0, 0, 1920, 1040)
+        return mi
+
+    def _frame(self, dpi: int) -> tuple[int, int]:
+        """Device pixels the border and title bar add around the content at ``dpi``."""
+        rc = wintypes.RECT(0, 0, 0, 0)
         adjust = getattr(user32, "AdjustWindowRectExForDpi", None)
         if adjust is not None:
             adjust(ctypes.byref(rc), STYLE, False, 0, dpi)
         else:
             user32.AdjustWindowRectEx(ctypes.byref(rc), STYLE, False, 0)
-        w, h = rc.right - rc.left, rc.bottom - rc.top
+        return rc.right - rc.left, rc.bottom - rc.top
+
+    def _screen(self, dpi: int | None = None, monitor=None) -> winsize.Screen:
+        dpi = dpi or self._window_dpi()
+        mi = self._monitor_info(monitor)
+        mon, work = mi.rcMonitor, mi.rcWork
+        fw, fh = self._frame(dpi)
+        key = f"{mi.szDevice or 'screen'}@{mon.right - mon.left}x{mon.bottom - mon.top}"
+        return winsize.Screen(key, work.right - work.left, work.bottom - work.top, dpi / 96, fw, fh)
+
+    def _apply_size(self, dpi: int | None = None, suggested: wintypes.RECT | None = None) -> None:
+        """Size the window for the monitor it's on (or is moving to): Auto or your saved size.
+
+        Called at start, on a DPI change (with Windows' suggested rect), at the end of a move,
+        when a display or the taskbar changes, and when you change the size."""
+        dpi = dpi or self._window_dpi()
+        fw, fh = self._frame(dpi)
+        monitor = None
         if suggested is not None:
-            user32.SetWindowPos(self.hwnd, None, suggested.left, suggested.top, w, h,
-                                SWP_NOZORDER | SWP_NOACTIVATE)
+            monitor = user32.MonitorFromRect(ctypes.byref(suggested), MONITOR_DEFAULTTONEAREST)
+        if self._moving and suggested is not None:
+            # Mid-drag onto a monitor with other scaling: take Windows' rect as it is (a different
+            # size here can bounce the window between monitors); the drop sets the real size.
+            scale = max(0.5, (suggested.right - suggested.left - fw) / CW)
+        else:
+            scale = winsize.current_scale(self.data, self._screen(dpi, monitor), CW, CH)
+        if scale != self.scale or self.fonts is None:
+            self.scale = scale
+            if self.fonts:
+                self.fonts.close()
+            if self.surface:
+                self.surface.close()
+                self.surface = None
+            self.fonts = gfx_win.Fonts(self.scale)
+            self.icons._cache.clear()
+        w, h = round(CW * self.scale) + fw, round(CH * self.scale) + fh
+        if suggested is not None:
+            left, top = suggested.left, suggested.top
+            if self._moving:
+                w, h = suggested.right - left, suggested.bottom - top
         else:
             cur = wintypes.RECT()
             user32.GetWindowRect(self.hwnd, ctypes.byref(cur))
-            user32.SetWindowPos(self.hwnd, None, cur.left, cur.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
+            left, top = cur.left, cur.top
+        if not self._moving:  # keep it on the screen, but don't fight a drag in progress
+            work = self._monitor_info(monitor).rcWork
+            left = max(work.left, min(left, work.right - w))
+            top = max(work.top, min(top, work.bottom - h))
+        user32.SetWindowPos(self.hwnd, None, left, top, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
+        user32.InvalidateRect(self.hwnd, None, False)
 
     def _apply_caption(self, theme: Theme) -> None:
         if dwmapi is None or not self.hwnd:
@@ -510,9 +577,16 @@ class ScreenTimeWindow:
             delta = (wparam >> 16) & 0xFFFF
             if delta & 0x8000:
                 delta -= 0x10000
-            v.wheel(delta / 120)
+            if wparam & MK_CONTROL:
+                self.set_window_size("bigger" if delta > 0 else "smaller")
+            else:
+                v.wheel(delta / 120)
             return 0
         if msg == WM_KEYDOWN:
+            ctrl = user32.GetKeyState(VK_CONTROL) < 0 and user32.GetKeyState(VK_MENU) >= 0
+            if ctrl and wparam in ZOOM_KEYS:
+                self.set_window_size(ZOOM_KEYS[wparam])
+                return 0
             name = KEYS.get(wparam)
             if name:
                 v.key(name)
@@ -545,9 +619,18 @@ class ScreenTimeWindow:
             return 0
         if msg == WM_DPICHANGED:
             rc = ctypes.cast(lparam, ctypes.POINTER(wintypes.RECT)).contents
-            self._apply_dpi((wparam >> 16) & 0xFFFF, rc)
-            user32.InvalidateRect(hwnd, None, False)
+            self._apply_size((wparam >> 16) & 0xFFFF, rc)
             return 0
+        if msg == WM_ENTERSIZEMOVE:
+            self._moving = True
+            return 0
+        if msg == WM_EXITSIZEMOVE:
+            self._moving = False
+            self._apply_size()  # dropped on another monitor: its size; and keep it on screen
+            return 0
+        if msg == WM_DISPLAYCHANGE or (msg == WM_SETTINGCHANGE and wparam == SPI_SETWORKAREA):
+            self._apply_size()
+            return None
         if msg == WM_CLOSE:
             self._save_position()
             user32.DestroyWindow(hwnd)

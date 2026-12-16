@@ -45,6 +45,7 @@ from .uidata import (
     week_start,
 )
 from .uidata import View as Snapshot
+from .winsize import SizeInfo
 
 CW, CH = 380, 496
 PAD = 8
@@ -91,6 +92,9 @@ class Host(Protocol):
         """Ask the tracker to ``check``, ``install`` or ``cancel``, or say ``settings`` changed."""
     def can_install(self) -> bool: ...
     def open_url(self, url: str) -> None: ...
+    def window_size(self) -> SizeInfo: ...
+    def set_window_size(self, action: str) -> None:
+        """``bigger``, ``smaller`` or ``auto`` (see :mod:`screentime.winsize`)."""
 
 
 @dataclass
@@ -931,13 +935,15 @@ class ScreenTimeView:
         c.text(PAD, 40, 200, 12, "GENERAL", F_HEAD, t.t3)
 
         y = 54
-        rows = ("Theme", "Start with Windows", "Pause tracking")
+        rows = ("Theme", "Window size", "Start with Windows", "Pause tracking")
         running = self.host.tracker_running()
         for k, label in enumerate(rows):
-            c.text(PAD, y, 200, 30, label, F_UI, t.t1 if (k < 2 or running) else t.t3)
+            c.text(PAD, y, 200, 30, label, F_UI, t.t1 if (k < 3 or running) else t.t3)
             if k == 0:
                 self._theme_toggle(c, y + 6)
             elif k == 1:
+                self._size_row(c, y + 6)
+            elif k == 2:
                 self._switch(c, ("autostart",), y + 6, self.host.autostart_enabled(), True)
             else:
                 paused = self.paused if self._pending_pause is None else self._pending_pause
@@ -1036,6 +1042,34 @@ class ScreenTimeView:
             color = t.seg_on_text if on else (t.t1 if self.hover == key else t.t2)
             c.text(bx, y, w, 18, label, F_UI, color, "c")
             bx += w
+
+    def _size_row(self, c: Canvas, y: float) -> None:
+        """Window size: [Auto]  150%  [− | +]. Auto looks selected like Dark/Light while it's on."""
+        t = self.theme
+        size = self.host.window_size()
+        bw = 22
+        x = RIGHT - (bw * 2 + 2)
+        c.rect(x, y, bw * 2 + 2, 18, t.seg, radius=8)
+        for i, (label, action, enabled) in enumerate((("\u2212", "smaller", size.can_smaller),
+                                                      ("+", "bigger", size.can_bigger))):
+            bx = x + 1 + i * (bw + 1)
+            if enabled:
+                self._button(c, ("size", action), bx, y, bw, 18, radius=8)
+            c.text(bx, y, bw, 18, label, F_UI, t.t1 if enabled else t.t3, "c")
+        c.line(x + bw + 1.5, y + 4, x + bw + 1.5, y + 14, t.line, 1)
+        val = f"{size.percent}%"
+        vw = c.measure("400%", F_UI) + 8
+        c.text(x - vw - 4, y, vw, 18, val, F_UI, t.t1, "r")
+        aw = c.measure("Auto", F_UI) + 24
+        ax = x - vw - aw - 8
+        c.rect(ax, y, aw, 18, t.seg, radius=8)
+        if size.auto:
+            c.rect(ax + 1, y + 1, aw - 2, 16, t.seg_on, radius=7)
+            c.text(ax, y, aw, 18, "Auto", F_UI, t.seg_on_text, "c")
+        else:
+            key = ("size", "auto")
+            self._hit(key, ax, y, aw, 18)
+            c.text(ax, y, aw, 18, "Auto", F_UI, t.t1 if self.hover == key else t.t2, "c")
 
     def _switch(self, c: Canvas, key: tuple, y: float, on: bool, enabled: bool) -> None:
         t = self.theme
@@ -1160,6 +1194,8 @@ class ScreenTimeView:
             self.host.update_request("settings")
         elif kind == "theme":
             self.set_theme(key[1])
+        elif kind == "size":
+            self.host.set_window_size(key[1])
         elif kind == "autostart":
             self.host.set_autostart(not self.host.autostart_enabled())
         elif kind == "pause":

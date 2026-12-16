@@ -73,6 +73,11 @@ class FakeHost:
         self.update_requests: list[str] = []
         self.installable = True
         self.opened: list[str] = []
+        from .winsize import Screen
+
+        self.screen = Screen("demo", 1920, 1032, 1.0, 16, 39)
+        """A 1080p monitor at 100%: Auto is 100% there."""
+        self.sizes: dict[str, str] = {}
 
     def now_ms(self) -> int:
         return _ms(self.now)
@@ -112,6 +117,25 @@ class FakeHost:
 
     def open_url(self, url: str) -> None:
         self.opened.append(url)
+
+    def window_size(self):
+        from . import winsize
+        from .view import CH, CW
+
+        return winsize.info(self, self.screen, CW, CH)
+
+    def set_window_size(self, action: str) -> None:
+        from . import winsize
+        from .view import CH, CW
+
+        winsize.change(self, self.screen, CW, CH, action)
+
+    # Where the window keeps the size you chose (the real one uses the database).
+    def get_setting(self, key: str, default: str | None = None) -> str | None:
+        return self.sizes.get(key, default)
+
+    def set_setting(self, key: str, value: str) -> None:
+        self.sizes[key] = value
 
 
 def demo_icons() -> dict:
