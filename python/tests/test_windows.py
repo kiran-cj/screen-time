@@ -89,8 +89,20 @@ def test_gdiplus_renders_the_window(tmp_path):
     def settings(view):
         view.page = "settings"
 
+    def icon_panel(view):
+        from screentime import iconimage as ii
+
+        data = bytearray()
+        for y in range(90):
+            for x in range(140):
+                data += bytes((x, y * 2, 160, 255))
+        view.mouse_down(*_center(view, ("app", view.snap.apps[0].exe)), "right")
+        view.receive_image(ii.Rgba(140, 90, bytes(data)))
+        view.clock_ref[0] += 1000
+        view.menu.style, view.menu.rounded = ii.PIXEL, True
+
     shots = {"day": None, "hover": hover, "week": week, "app-menu": app_menu, "cat-menu": cat_menu,
-             "settings": settings}
+             "settings": settings, "icon-panel": icon_panel}
     for scale in (1.0, 1.5):
         for name, setup in shots.items():
             path = out / f"window-{name}@{scale}x.png"
@@ -176,3 +188,62 @@ def test_friendly_names_from_real_exes():
         assert friendly_name("notepad.exe", notepad)
     assert package_name(r"C:\Program Files\App\app.exe") is None
     assert friendly_name("missing.exe", r"C:\nowhere\missing.exe") is None
+
+
+def test_images_in_from_files_clipboard_bitmaps_and_icons():
+    import struct
+
+    from screentime import icon_win, imagein_win
+    from screentime import iconimage as ii
+
+    pic = ii.Rgba(40, 20, bytes((200, 40, 10, 255)) * 800)
+    got = imagein_win.decode(ii.encode_png(pic))
+    assert isinstance(got, ii.Rgba) and (got.width, got.height) == (40, 20)
+    assert got.pixel(10, 10) == (200, 40, 10, 255)
+    # A clipboard bitmap (DIB, bottom-up 32 bpp) gets its file header back and reads.
+    w = h = 4
+    dib = struct.pack("<IiiHHIIiiII", 40, w, h, 1, 32, 0, w * h * 4, 0, 0, 0, 0)
+    dib += bytes((0, 0, 255, 0)) * (w * h)
+    red = imagein_win.decode(imagein_win.dib_to_bmp(dib))
+    assert isinstance(red, ii.Rgba) and red.pixel(1, 1)[:3] == (255, 0, 0)
+    assert imagein_win.decode(b"not an image") == ii.UNREADABLE
+    assert imagein_win.decode(b"\0" * (ii.MAX_BYTES + 1)) == ii.TOO_LARGE
+    big = ii.Rgba(900, 300, bytes((1, 2, 3, 255)) * 270000)
+    shrunk = imagein_win.decode(ii.encode_png(big))
+    assert (shrunk.width, shrunk.height) == (ii.SOURCE_PX, 85)
+    assert icon_win.icon_from_rgba(ii.at_size(pic, 16))
+
+
+def test_drop_target_answers_through_its_vtable():
+    import ctypes
+
+    from screentime import imagein_win as iw
+
+    class View:
+        def __init__(self):
+            self.over, self.left = [], 0
+
+        def drag_over(self, x, y):
+            self.over.append((x, y))
+            return True
+
+        def drag_leave(self):
+            self.left += 1
+
+    view = View()
+    t = iw.DropTarget(None, view, lambda x, y: (x / 2, y / 2))
+    VP = ctypes.POINTER(ctypes.c_void_p)
+    vtbl = ctypes.cast(ctypes.cast(t.ptr, VP)[0], VP)
+    qi = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_char_p, VP)(vtbl[0])
+    out = ctypes.c_void_p()
+    assert qi(t.ptr, iw.IID_IDROPTARGET, ctypes.byref(out)) == 0 and out.value == t.ptr
+    assert qi(t.ptr, b"\1" * 16, ctypes.byref(out)) != 0
+    effect = ctypes.c_ulong(7)
+    t._offered = True
+    over = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_ulong, *iw._PT,
+                              ctypes.POINTER(ctypes.c_ulong))(vtbl[4])
+    point = ((30 << 32) | 50,) if len(iw._PT) == 1 else (50, 30)
+    assert over(t.ptr, 0, *point, ctypes.byref(effect)) == 0
+    assert effect.value == iw.DROPEFFECT_COPY and view.over  # mapped through ScreenToClient
+    leave = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(vtbl[5])
+    assert leave(t.ptr) == 0 and view.left == 1

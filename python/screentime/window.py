@@ -21,7 +21,7 @@ from ctypes import wintypes
 from datetime import date, datetime
 from pathlib import Path
 
-from . import gfx_win, icon_win, launch, updates, winsize
+from . import gfx_win, icon_win, iconimage, imagein_win, launch, updates, winsize
 from .platform_win import FLUSH_MESSAGE, PAUSE_MESSAGE, UPDATE_MESSAGE, UPDATE_REQUESTS, last_input_utc
 from .storage import Storage
 from .ui_logic import Theme
@@ -59,6 +59,7 @@ WM_DISPLAYCHANGE, WM_SETTINGCHANGE = 0x007E, 0x001A
 WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE = 0x0231, 0x0232
 SPI_SETWORKAREA = 0x002F
 MK_CONTROL, VK_CONTROL, VK_MENU = 0x0008, 0x11, 0x12
+VK_V = 0x56
 ZOOM_KEYS = {0xBB: "bigger", 0x6B: "bigger", 0xBD: "smaller", 0x6D: "smaller", 0x30: "auto", 0x60: "auto"}
 """Ctrl + these: = and numpad +, - and numpad -, 0 and numpad 0."""
 HTCLIENT = 1
@@ -145,6 +146,7 @@ def _declare() -> None:
         (user32.MonitorFromRect, [ctypes.POINTER(wintypes.RECT), D], H),
         (user32.GetMonitorInfoW, [H, ctypes.POINTER(MONITORINFOEXW)], B),
         (user32.GetKeyState, [I], ctypes.c_short),
+        (user32.DestroyIcon, [wintypes.HICON], wintypes.BOOL),
         (kernel32.GetModuleHandleW, [wintypes.LPCWSTR], wintypes.HMODULE),
         (kernel32.CreateMutexW, [wintypes.LPVOID, B, wintypes.LPCWSTR], H),
         (shell32.SHDefExtractIconW, [wintypes.LPCWSTR, I, U, ctypes.POINTER(wintypes.HICON),
@@ -199,7 +201,20 @@ class AppIcons:
             self._cache[key] = self._load(exe, px)
         return self._cache[key]
 
+    def forget(self, exe: str) -> None:
+        for key in [k for k in self._cache if k[0] == exe]:
+            if self._cache[key]:
+                user32.DestroyIcon(self._cache[key])
+            del self._cache[key]
+
     def _load(self, exe: str, px: int) -> int:
+        custom = self.data.app_icon(exe)
+        if custom is not None:  # set in the window: wins over the app's own icon
+            try:
+                img = iconimage.at_size(iconimage.decode_png(custom.icon), px, custom.style)
+                return icon_win.icon_from_rgba(img)
+            except (ValueError, OSError):
+                log.exception("Could not draw the custom icon for %s", exe)
         path = self.data.app_path(exe)
         if not path:
             return 0
@@ -300,6 +315,9 @@ class ScreenTimeWindow:
         if url.startswith("https://"):
             os.startfile(url)  # noqa: S606 - opens the default browser
 
+    def icons_changed(self, exe: str) -> None:
+        self.icons.forget(exe)
+
     def window_size(self) -> winsize.SizeInfo:
         return winsize.info(self.data, self._screen(), CW, CH)
 
@@ -354,6 +372,9 @@ class ScreenTimeWindow:
 
         self._fill_app_names()
         self.view.reload()
+        self._drop = imagein_win.DropTarget(self.hwnd, self.view,
+                                            lambda x, y: (x / self.scale, y / self.scale))
+        self._drop.register()
         user32.ShowWindow(self.hwnd, SW_SHOW)
         user32.UpdateWindow(self.hwnd)
         self._refresh()
@@ -366,6 +387,17 @@ class ScreenTimeWindow:
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
         self._close()
+
+    def _paste(self) -> None:
+        """Ctrl+V with an app menu or the icon panel open: an image goes to the icon panel, text to
+        the name being typed."""
+        image = imagein_win.clipboard_image(self.hwnd)
+        if image is not None:
+            self.view.receive_image(image)
+            return
+        text = imagein_win.clipboard_text(self.hwnd)
+        if text:
+            self.view.paste_text(text)
 
     def _fill_app_names(self) -> None:
         """Read names for apps the tracker saw before it recorded them (older history)."""
@@ -587,6 +619,9 @@ class ScreenTimeWindow:
             if ctrl and wparam in ZOOM_KEYS:
                 self.set_window_size(ZOOM_KEYS[wparam])
                 return 0
+            if ctrl and wparam == VK_V and v.wants_image():
+                self._paste()
+                return 0
             name = KEYS.get(wparam)
             if name:
                 v.key(name)
@@ -636,6 +671,8 @@ class ScreenTimeWindow:
             user32.DestroyWindow(hwnd)
             return 0
         if msg == WM_DESTROY:
+            if getattr(self, "_drop", None) is not None:
+                self._drop.revoke()
             user32.PostQuitMessage(0)
             return 0
         return None

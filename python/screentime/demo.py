@@ -78,6 +78,7 @@ class FakeHost:
         self.screen = Screen("demo", 1920, 1032, 1.0, 16, 39)
         """A 1080p monitor at 100%: Auto is 100% there."""
         self.sizes: dict[str, str] = {}
+        self.icons_reset: list[str] = []
 
     def now_ms(self) -> int:
         return _ms(self.now)
@@ -130,6 +131,9 @@ class FakeHost:
 
         winsize.change(self, self.screen, CW, CH, action)
 
+    def icons_changed(self, exe: str) -> None:
+        self.icons_reset.append(exe)
+
     # Where the window keeps the size you chose (the real one uses the database).
     def get_setting(self, key: str, default: str | None = None) -> str | None:
         return self.sizes.get(key, default)
@@ -172,7 +176,15 @@ def render(view, path: Path, scale: float = 2.0) -> None:
     from .gfx import PilCanvas
     from .view import CH, CW
 
-    canvas = PilCanvas(CW, CH, scale=scale, icons=demo_icons())
+    icons = demo_icons()
+    for exe in view.data.custom_icon_exes():  # icons set in the window win, as in the real one
+        from PIL import Image
+
+        from . import iconimage
+
+        icon = iconimage.decode_png(view.data.app_icon(exe).icon)
+        icons[exe] = Image.frombytes("RGBA", (icon.width, icon.height), icon.data)
+    canvas = PilCanvas(CW, CH, scale=scale, icons=icons)
     view.paint(canvas)
     canvas.save(path)
 

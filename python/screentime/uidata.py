@@ -51,6 +51,19 @@ class Category:
     is_other: bool = False
 
 
+@dataclass(frozen=True)
+class AppIcon:
+    """A custom icon (see the app_icons table)."""
+
+    exe: str
+    icon: bytes
+    """64 px PNG."""
+    source: bytes | None
+    crop: str | None
+    style: str
+    rounded: bool
+
+
 @dataclass
 class AppRow:
     exe: str
@@ -281,6 +294,37 @@ class UiData:
     def app_path(self, exe: str) -> str | None:
         row = self.conn.execute("SELECT path FROM app_paths WHERE exe = ?", (exe,)).fetchone()
         return row[0] if row else None
+
+    # ---------------------------------------------------------- custom icons
+
+    def app_icon(self, exe: str) -> AppIcon | None:
+        """The custom icon set for ``exe`` in the window, if any."""
+        try:
+            row = self.conn.execute(
+                "SELECT icon, source, crop, style, rounded FROM app_icons WHERE exe = ?", (exe,)).fetchone()
+        except sqlite3.OperationalError:  # an older database without the table
+            return None
+        if row is None:
+            return None
+        return AppIcon(exe, bytes(row[0]), bytes(row[1]) if row[1] is not None else None, row[2], row[3],
+                       bool(row[4]))
+
+    def custom_icon_exes(self) -> set[str]:
+        try:
+            return {r[0] for r in self.conn.execute("SELECT exe FROM app_icons")}
+        except sqlite3.OperationalError:
+            return set()
+
+    def set_app_icon(self, icon: AppIcon) -> None:
+        self.conn.execute(
+            "INSERT INTO app_icons (exe, icon, source, crop, style, rounded) VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(exe) DO UPDATE SET icon = excluded.icon, source = excluded.source, "
+            "crop = excluded.crop, style = excluded.style, rounded = excluded.rounded",
+            (icon.exe, icon.icon, icon.source, icon.crop, icon.style, int(icon.rounded)))
+
+    def clear_app_icon(self, exe: str) -> None:
+        """Back to the app's own icon."""
+        self.conn.execute("DELETE FROM app_icons WHERE exe = ?", (exe,))
 
     # ------------------------------------------------------------- settings
 

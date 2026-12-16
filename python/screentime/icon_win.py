@@ -54,3 +54,23 @@ def make_icon(size: int = 32) -> int:
     gdi32.DeleteObject(mask)
     gdi32.DeleteObject(color)
     return icon or 0
+
+
+def icon_from_rgba(img) -> int:
+    """An HICON from an :class:`~screentime.iconimage.Rgba` (straight alpha, as icons want)."""
+    w, h = img.width, img.height
+    header = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+    bits = ctypes.c_void_p()
+    color = gdi32.CreateDIBSection(None, ctypes.byref(header), 0, ctypes.byref(bits), None, 0)
+    if not color:
+        return 0
+    bgra = bytearray(img.data)
+    bgra[0::4], bgra[2::4] = img.data[2::4], img.data[0::4]
+    ctypes.memmove(bits.value, bytes(bgra), len(bgra))
+    zeros = ctypes.create_string_buffer(((w + 15) // 16) * 2 * h)
+    mask = gdi32.CreateBitmap(w, h, 1, 1, zeros)
+    info = ICONINFO(True, 0, 0, mask, color)
+    icon = user32.CreateIconIndirect(ctypes.byref(info))
+    gdi32.DeleteObject(mask)
+    gdi32.DeleteObject(color)
+    return icon or 0

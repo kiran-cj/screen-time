@@ -8,7 +8,7 @@ from screentime.demo import FakeHost, make_demo_db
 from screentime.gfx import Canvas
 from screentime.storage import Storage
 from screentime.uidata import PALETTE, UiData
-from screentime.view import DISCO_MS, HINT_TEXT, AppMenu, CatMenu, ScreenTimeView
+from screentime.view import DISCO_MS, HINT_FIRST_MS, HINT_GAP_MS, HINT_TEXT, AppMenu, CatMenu, ScreenTimeView
 
 TODAY = date(2026, 12, 15)
 NOW = datetime(2026, 12, 15, 16, 2)
@@ -251,14 +251,37 @@ def test_footer_hint_shows_at_most_three_times(env):
     view, _, clock = env
     apps = [a.exe for a in view.snap.apps[:4]]
     shown = 0
+    clock[0] += HINT_FIRST_MS
     for exe in apps * 2:
         view.mouse_move(*center(view, ("app", exe)))
         clock[0] += 100
         if HINT_TEXT in paint(view):
             shown += 1
-        clock[0] += 5000
+        clock[0] += 3000
         view.tick()
+        clock[0] += HINT_GAP_MS
     assert view._hint_count == 3 and shown == 3
+
+
+def test_footer_hint_waits_between_showings(env):
+    view, _, clock = env
+    a, b = (x.exe for x in view.snap.apps[:2])
+    view.mouse_move(*center(view, ("app", a)))
+    clock[0] += 100
+    assert HINT_TEXT not in paint(view)  # too soon after the window opened
+    clock[0] += HINT_FIRST_MS
+    view.mouse_move(*center(view, ("app", b)))
+    clock[0] += 100
+    assert HINT_TEXT in paint(view)
+    clock[0] += 3000  # 2.5 s on screen plus the slides
+    view.tick()
+    view.mouse_move(*center(view, ("app", a)))
+    clock[0] += 100
+    assert HINT_TEXT not in paint(view)
+    clock[0] += HINT_GAP_MS
+    view.mouse_move(*center(view, ("app", b)))
+    clock[0] += 100
+    assert HINT_TEXT in paint(view)
 
 
 def test_settings_page(env):
@@ -398,3 +421,139 @@ def test_window_size_row(env):
     click(view, ("size", "smaller"))
     click(view, ("size", "auto"))
     assert host.window_size().auto and host.window_size().percent == 100
+
+
+# ------------------------------------------------------------------ custom icons
+
+
+def _picture(w=120, h=80):
+    from screentime.iconimage import Rgba
+
+    data = bytearray()
+    for y in range(h):
+        for x in range(w):
+            data += bytes((x * 2 % 256, y * 3 % 256, 90, 255))
+    return Rgba(w, h, bytes(data))
+
+
+def _open_panel(view):
+    exe = view.snap.apps[0].exe
+    click(view, ("app", exe), "right")
+    click(view, ("am-icon",))
+    return exe
+
+
+def test_icon_panel_starts_small_and_grows_when_an_image_arrives(env):
+    from screentime.view import COMPACT_W, FULL_H, FULL_W, GROW_MS, IconPanel
+
+    view, host, clock = env
+    exe = _open_panel(view)
+    p = view.menu
+    assert isinstance(p, IconPanel) and p.exe == exe and not p.full
+    texts = paint(view)
+    assert "Drop an image" in texts and "Up to 20 MB" in texts and "Apply" not in texts
+    # The panel is placed so the grown one still fits in the window.
+    from screentime.view import CH, CW
+    assert p.x + FULL_W <= CW - 4 and p.y + FULL_H <= CH - 4
+    x0, y0 = p.x, p.y
+
+    assert view.receive_image("Image too large")
+    assert "Image too large" in paint(view) and not p.full
+
+    assert view.receive_image(_picture())
+    assert p.full and p.error == "" and view.animating()
+    clock[0] += GROW_MS / 2
+    texts = paint(view)
+    assert "Apply" not in texts  # still growing
+    assert (p.x, p.y) == (x0, y0)  # the top-left corner stays put
+    clock[0] += GROW_MS
+    view.tick()
+    texts = paint(view)
+    assert "Apply" in texts and "Smooth" in texts and "Rounded corners" in texts
+    assert "Reset to original" not in texts  # nothing to go back to yet
+    assert COMPACT_W < FULL_W
+
+
+def test_apply_saves_the_icon_and_it_can_be_reset(env):
+    from screentime import iconimage as ii
+
+    view, host, clock = env
+    exe = _open_panel(view)
+    view.receive_image(_picture())
+    clock[0] += 1000
+    click(view, ("ip-style", "pixel"))
+    click(view, ("ip-round",))
+    click(view, ("ip-apply",))
+    assert view.menu is None and host.icons_reset == [exe]
+    saved = view.data.app_icon(exe)
+    assert saved.style == "pixel" and saved.rounded
+    icon = ii.decode_png(saved.icon)
+    assert icon.width == ii.ICON_PX and icon.pixel(0, 0)[3] == 0  # rounded corner
+
+    # Opening it again shows the saved choices at full size, with Reset to original.
+    _open_panel(view)
+    p = view.menu
+    assert p.full and p.style == "pixel" and p.rounded and p.crop == ii.Crop.parse(saved.crop)
+    assert "Reset to original" in paint(view)
+    click(view, ("ip-reset",))
+    assert view.data.app_icon(exe) is None and view.menu is None
+
+
+def test_crop_square_moves_and_resizes_inside_the_image(env):
+    from screentime import iconimage as ii
+
+    view, _, clock = env
+    _open_panel(view)
+    view.receive_image(_picture(120, 80))
+    clock[0] += 1000
+    p = view.menu
+    assert p.crop == ii.Crop(20, 0, 80)
+    x, y = center(view, ("ip-crop", "se"))
+    view.mouse_down(x, y)
+    view.mouse_move(x - 30, y - 30)
+    view.mouse_up(x - 30, y - 30)
+    assert p.crop.x == 20 and p.crop.y == 0 and p.crop.side < 80
+    small = p.crop.side
+    x, y = center(view, ("ip-crop", "move"))
+    view.mouse_down(x, y)
+    view.mouse_move(x + 500, y + 500)  # far past the edge: stops at the corner
+    view.mouse_up(x + 500, y + 500)
+    assert p.crop == ii.Crop(120 - small, 80 - small, small)
+
+
+def test_esc_and_cancel_close_the_panel_without_saving(env):
+    view, _, clock = env
+    exe = _open_panel(view)
+    view.receive_image(_picture())
+    view.key("esc")
+    assert view.menu is None and view.data.app_icon(exe) is None
+    _open_panel(view)
+    click(view, ("ip-cancel",))
+    assert view.menu is None
+
+
+def test_dropping_an_image_on_an_app_row(env):
+    from screentime.view import IconPanel
+
+    view, _, _ = env
+    exe = view.snap.apps[1].exe
+    x, y = center(view, ("app", exe))
+    assert view.drag_over(x, y) and view.drop_row == exe
+    assert not view.drag_over(5, 5)  # not on an app
+    view.drag_leave()
+    assert view.drop_row is None
+    assert view.receive_image(_picture(), x, y)
+    assert isinstance(view.menu, IconPanel) and view.menu.exe == exe and view.menu.full
+    assert not view.receive_image(_picture(), None, None) or view.menu.exe == exe
+
+
+def test_paste_goes_to_the_open_menu(env):
+    view, _, _ = env
+    assert not view.wants_image()
+    exe = view.snap.apps[0].exe
+    click(view, ("app", exe), "right")
+    assert view.wants_image()
+    view.paste_text("  My   App ")
+    assert view.menu.name_field.text == "My App"
+    assert view.receive_image(_picture())  # an image pasted with the app menu open
+    assert view.menu.exe == exe and view.menu.full
