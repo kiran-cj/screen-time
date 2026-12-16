@@ -606,6 +606,94 @@ def test_apps_under_two_minutes_are_left_out_of_the_lists(env):
     assert first.exe not in [a.exe for a in view.visible_apps()]
 
 
+def _with_short_apps(view):
+    """Make the last three apps of the day short, so the lists leave them out."""
+    from dataclasses import replace
+
+    from screentime.view import MIN_APP_MS
+
+    for k, secs in ((-1, 42), (-2, 95), (-3, 110)):
+        view.snap.apps[k] = replace(view.snap.apps[k], ms=secs * 1000)
+    assert view.hidden_apps() == 3
+    return MIN_APP_MS
+
+
+def test_view_all_row_ends_most_used_and_brings_up_all_apps(env):
+    """CJ, Dec 16: "··· +N apps" and "View all" end MOST USED; All apps slides up over Categories."""
+    from screentime.view import PANEL_MS
+
+    view, _, clock = env
+    _with_short_apps(view)
+    click(view, ("more",))
+    view.wheel(-50)
+    texts = paint(view)
+    assert "+3 apps" in texts and "View all" in texts
+    click(view, ("all-open",))
+    assert view.all_apps
+    clock[0] += PANEL_MS
+    texts = paint(view)
+    assert f"ALL APPS · {len(view.snap.apps)}" in texts
+    assert "42s" in texts and "1m 35s" in texts  # under 2 minutes, in seconds
+    # Its rows are the apps' own: right-click edits them as anywhere else.
+    exe = view.snap.apps[-1].exe
+    click(view, ("app", exe), "right")
+    assert isinstance(view.menu, AppMenu) and view.menu.exe == exe
+    view.key("esc")
+    assert view.menu is None and view.all_apps
+    view.key("esc")
+    assert not view.all_apps
+    clock[0] += PANEL_MS
+    texts = paint(view)
+    assert "CATEGORIES" in texts and not any(t.startswith("ALL APPS") for t in texts)
+
+
+def test_view_all_row_needs_left_out_apps(env):
+    view, _, _ = env
+    click(view, ("more",))
+    view.wheel(-50)
+    assert view.hidden_apps() == 0
+    assert "View all" not in paint(view)
+
+
+def test_hovering_a_bar_shows_only_its_apps_in_all_apps(env):
+    """CJ, Dec 16: with All apps up, a hovered bar narrows the list to that hour's (or day's) apps."""
+    from screentime.view import LIST_MS, PANEL_MS
+
+    view, _, clock = env
+    view.open_all_apps()
+    clock[0] += PANEL_MS
+    paint(view)
+    view.mouse_move(*center(view, ("bar", 10)))
+    bucket = view.snap.buckets[10]
+    rows = view.all_rows()
+    assert {a.exe for a, _ in rows} == set(bucket.by_app)
+    assert [ms for _, ms in rows] == sorted(bucket.by_app.values(), reverse=True)
+    assert view.animating()
+    clock[0] += LIST_MS
+    texts = paint(view)
+    assert f"ALL APPS · 10:00 · {len(rows)}" in texts
+    click(view, ("all-close",))
+    assert not view.all_apps
+
+
+def test_app_menu_icon_lights_up_under_the_mouse(env):
+    """D3: a fill and an amber pencil badge only while the mouse is on the icon."""
+    view, _, _ = env
+    exe = view.snap.apps[0].exe
+    click(view, ("app", exe), "right")
+    calls = []
+
+    class Circles(RecordingCanvas):
+        def circle(self, *a, **k):
+            calls.append(a)
+
+    view.paint(Circles())
+    assert not calls
+    view.mouse_move(*center(view, ("am-icon",)))
+    view.paint(Circles())
+    assert calls
+
+
 def test_installed_line_then_checked(env):
     """CJ, Dec 16: after an update, "Installed 12m ago" (minutes for the first hour, then hours);
     after 24 hours the usual "Checked … ago"."""

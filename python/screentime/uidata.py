@@ -82,6 +82,8 @@ class Bucket:
     active_ms: int = 0
     idle_ms: int = 0
     by_category: dict[str, int] = field(default_factory=dict)
+    by_app: dict[str, int] = field(default_factory=dict)
+    """Active time per exe within this bar."""
 
 
 @dataclass
@@ -132,6 +134,15 @@ def normalise_hex(text: str) -> str:
     if not match:
         raise EditError("Invalid code")
     return "#" + match.group(1).upper()
+
+
+def format_app_time(ms: int, short_ms: int = 2 * MIN_MS) -> str:
+    """Like :func:`format_minutes`, but under ``short_ms`` with seconds: ``1m 35s``, ``42s``."""
+    if ms >= short_ms:
+        return format_minutes(ms)
+    seconds = round(ms / 1000)
+    minutes, seconds = divmod(seconds, 60)
+    return f"{minutes}m {seconds}s" if minutes else f"{seconds}s"
 
 
 def format_minutes(ms: int) -> str:
@@ -406,6 +417,7 @@ class UiData:
                 bucket = buckets[i]
                 bucket.active_ms += ms
                 bucket.by_category[cat] = bucket.by_category.get(cat, 0) + ms
+                bucket.by_app[exe] = bucket.by_app.get(exe, 0) + ms
                 per_app[exe] = per_app.get(exe, 0) + ms
 
         for s, e in self._idle_periods(lo, hi, now_ms):

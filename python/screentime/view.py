@@ -28,8 +28,10 @@ from .ui_logic import (
     Theme,
     day_label,
     decipher,
+    ease_in_out,
     ease_out,
     lerp,
+    mix,
     nice_hours,
     scramble,
     week_label,
@@ -39,9 +41,11 @@ from .uidata import (
     IDLE_NAME,
     PALETTE,
     AppIcon,
+    AppRow,
     Category,
     EditError,
     UiData,
+    format_app_time,
     format_minutes,
     normalise_hex,
     week_start,
@@ -89,6 +93,12 @@ SETTINGS_FOOT_H = 30
 INSTALLED_FOR_MS = 24 * 3600_000
 """How long Settings says "Installed 12m ago" after an update, before "Checked …" again."""
 MIN_APP_MS = 2 * 60_000
+PANEL_MS = 250
+"""How long the All apps list takes to slide up over Categories (and back down)."""
+LIST_MS = 250
+"""How long the All apps list takes to change when a bar is hovered."""
+PANEL_TOP = 182
+"""Where the All apps list stops: just under the chart, so its heading sits where CATEGORIES is."""
 """Apps with less time than this in the day or week shown are left out of the app lists (CJ, Dec 16)."""
 
 
@@ -348,6 +358,18 @@ class ScreenTimeView:
         self._disco_t0: float | None = None
         self._disco_seed = self.rng.randrange(1 << 30)
         self.rows_fit = 6
+        self.all_apps = False
+        """The All apps list is up over Categories and Most used."""
+        self.all_scroll = 0
+        self.all_fit = 10
+        self._panel_anim = Anim(PANEL_MS)
+        self._panel_closing = False
+        self._apps_hy = float(FOOT_Y - 40)
+        """Where the MOST USED heading was last painted: the All apps list rises from there."""
+        self._list_anim = Anim(LIST_MS)
+        self._list_key: int | None = None
+        self._list_from: list[tuple[AppRow, int]] = []
+        self._list_shown: list[tuple[AppRow, int]] = []
         self.update = host.update_state()
         self._upd_pending: tuple[str, float] | None = None
         """A status shown at once after a click, until the tracker's answer arrives."""
@@ -432,7 +454,8 @@ class ScreenTimeView:
         now = self.clock()
         return (self._bar_anim.running(now) or self._cat_anim.running(now) or self._seg_anim.running(now)
                 or self._hint_t0 is not None or self._disco_t0 is not None or self._egg_t0 is not None
-                or (isinstance(self.menu, IconPanel) and self.menu.grow_t0 is not None))
+                or (isinstance(self.menu, IconPanel) and self.menu.grow_t0 is not None)
+                or self._panel_anim.running(now) or self._list_anim.running(now))
 
     def tick(self) -> bool:
         """Advance time-based effects; returns whether another frame is needed."""
@@ -488,6 +511,8 @@ class ScreenTimeView:
         self._paint_chart(c)
         y = self._paint_categories(c)
         self._paint_apps(c, y)
+        if self.all_apps or self._panel_closing:
+            self._paint_all_apps(c)
         self._paint_footer(c)
         if self.menu is not None:
             self._hit(("menu-outside",), 0, 0, CW, CH)
@@ -668,8 +693,7 @@ class ScreenTimeView:
     def _paint_tag(self, c: Canvas, i: int, scale: int) -> None:
         t = self.theme
         b = self.snap.buckets[i]
-        when = f"{b.start:%H}:00" if self.snap.kind == "day" else f"{b.start:%a} {b.start.day} {b.start:%b}"
-        label = f"{when} · {format_minutes(b.active_ms)}"
+        label = f"{self._bar_when(i)} · {format_minutes(b.active_ms)}"
         w = c.measure(label, F_SMALL) + 14
         x, bw = self.bar_rects()[i]
         bar_top = CHART_BASE - min(CHART_H, (b.active_ms + b.idle_ms) / scale * CHART_H)
@@ -778,66 +802,220 @@ class ScreenTimeView:
             apps = [a for a in apps if a.category == self.filter]
         return apps
 
+    def hidden_apps(self) -> int:
+        """How many apps of this day or week the lists leave out for being under MIN_APP_MS."""
+        return sum(1 for a in self.snap.apps if a.ms < MIN_APP_MS)
+
+    def _list_items(self) -> int:
+        """Rows of MOST USED: its apps, plus the "+N apps · View all" row when some are left out."""
+        extra = 1 if (self.hidden_apps() and not self.filter) else 0
+        return len(self.visible_apps()) + extra
+
     def _paint_apps(self, c: Canvas, y: float) -> None:
         t = self.theme
         hy = y + 2
+        self._apps_hy = hy
         heading = "MOST USED" if not self.filter else f"MOST USED · {self.filter.upper()}"
         c.text(PAD, hy, 280, 12, heading, F_HEAD, t.t3)
         apps = self.visible_apps()
+        hidden = self.hidden_apps() if not self.filter else 0
+        items = len(apps) + (1 if hidden else 0)
         top = hy + 15
         bottom = FOOT_Y - 2
         self.rows_fit = max(1, int((bottom - top) // APP_ROW))
-        more = len(apps) > self.rows_fit
+        more = items > self.rows_fit
         if more or self.expanded:
             label = "Show less" if self.expanded else "Show more"
             w = c.measure(label, F_MORE) + 12
             self._button(c, ("more",), RIGHT - w + 6, hy - 3, w, 17)
             c.text(RIGHT - w + 6, hy - 3, w, 17, label, F_MORE, t.acc, "c")
-        if not apps:
+        if not items:
             text = "No apps yet" if not self.filter else f"No apps in {self.filter} here"
             c.text(PAD, top, 300, APP_ROW, text, F_UI, t.t3)
             return
         if not self.expanded:
             self.scroll = 0
-        self.scroll = max(0, min(self.scroll, max(0, len(apps) - self.rows_fit)))
-        shown = apps[self.scroll: self.scroll + self.rows_fit + (1 if self.expanded else 0)]
-        colors = self.colors()
-        cats = {cat.name for cat in self.cats}
+        self.scroll = max(0, min(self.scroll, max(0, items - self.rows_fit)))
+        end = self.scroll + self.rows_fit + (1 if self.expanded else 0)
         menu_exe = self.menu.exe if isinstance(self.menu, (AppMenu, IconPanel)) else None
         c.push_clip(0, top, CW, self.rows_fit * APP_ROW)
-        for k, app in enumerate(shown):
+        for k, idx in enumerate(range(self.scroll, min(end, items))):
             ry = top + k * APP_ROW
-            key = ("app", app.exe)
-            if ry < top + self.rows_fit * APP_ROW:
-                self._hit(key, 0, ry, CW - 6, APP_ROW)
-            hl = (self.hover == key and self.menu is None and self.drag is None) or app.exe == menu_exe
-            if hl:
-                c.rect(PAD - 4, ry, CW - 2 * PAD + 8, APP_ROW, t.off, radius=6)
-            if app.exe == self.drop_row:
-                c.frame(PAD - 4, ry, CW - 2 * PAD + 8, APP_ROW, t.acc, radius=6, width=1.5)
-            dim = app.uncategorised or app.category not in cats
-            if not dim:
-                c.rect(PAD - 2 if hl else PAD - 6, ry + 4, 3, APP_ROW - 8, colors.get(app.category, t.bar),
-                       radius=1.5)
-            if not c.icon(app.exe, PAD + 1, ry + 0.5, 16):
-                c.rect(PAD + 1, ry + 0.5, 16, 16, t.off, radius=3)
-                c.frame(PAD + 4.5, ry + 4, 9, 9, t.t3, radius=1, width=1)
-            tc = t.t3 if dim else t.t1
-            time_w = 60
-            label_w = 0
-            if dim:
-                label_w = c.measure("Uncategorised", F_SMALL) + 14
-                c.text(RIGHT - time_w - label_w, ry, label_w, APP_ROW, "Uncategorised", F_SMALL, t.t3, "r")
-            name_w = RIGHT - time_w - label_w - (PAD + 22)
-            c.text(PAD + 22, ry, name_w, APP_ROW, app.name, F_UI, tc)
-            c.text(RIGHT - time_w, ry, time_w, APP_ROW, format_minutes(app.ms), F_UI, tc, "r")
+            visible = ry < top + self.rows_fit * APP_ROW
+            if idx < len(apps):
+                app = apps[idx]
+                if visible:
+                    self._hit(("app", app.exe), 0, ry, CW - 6, APP_ROW)
+                self._app_row(c, app, app.ms, ry, menu_exe)
+            else:
+                self._view_all_row(c, ry, hidden, visible)
         c.pop_clip()
-        if self.expanded and len(apps) > self.rows_fit:
+        if self.expanded and items > self.rows_fit:
             track_h = self.rows_fit * APP_ROW
-            thumb = max(12, track_h * self.rows_fit / len(apps))
-            span = len(apps) - self.rows_fit
+            thumb = max(12, track_h * self.rows_fit / items)
+            span = items - self.rows_fit
             ty = top + (track_h - thumb) * (self.scroll / span if span else 0)
             c.rect(CW - 4, ty, 2, thumb, t.t3, alpha=0.6, radius=1)
+
+    def _app_row(self, c: Canvas, app: AppRow, ms: int, ry: float, menu_exe: str | None,
+                 live: bool = True) -> None:
+        """One app: colour strip, icon, name, Uncategorised tag, time. ``live`` rows show hover."""
+        t = self.theme
+        key = ("app", app.exe)
+        hl = live and ((self.hover == key and self.menu is None and self.drag is None) or app.exe == menu_exe)
+        if hl:
+            c.rect(PAD - 4, ry, CW - 2 * PAD + 8, APP_ROW, t.off, radius=6)
+        if live and app.exe == self.drop_row:
+            c.frame(PAD - 4, ry, CW - 2 * PAD + 8, APP_ROW, t.acc, radius=6, width=1.5)
+        dim = app.uncategorised or app.category not in {cat.name for cat in self.cats}
+        if not dim:
+            c.rect(PAD - 2 if hl else PAD - 6, ry + 4, 3, APP_ROW - 8, self.colors().get(app.category, t.bar),
+                   radius=1.5)
+        if not c.icon(app.exe, PAD + 1, ry + 0.5, 16):
+            c.rect(PAD + 1, ry + 0.5, 16, 16, t.off, radius=3)
+            c.frame(PAD + 4.5, ry + 4, 9, 9, t.t3, radius=1, width=1)
+        tc = t.t3 if dim else t.t1
+        time_w = 60
+        label_w = 0
+        if dim:
+            label_w = c.measure("Uncategorised", F_SMALL) + 14
+            c.text(RIGHT - time_w - label_w, ry, label_w, APP_ROW, "Uncategorised", F_SMALL, t.t3, "r")
+        name_w = RIGHT - time_w - label_w - (PAD + 22)
+        c.text(PAD + 22, ry, name_w, APP_ROW, app.name, F_UI, tc)
+        c.text(RIGHT - time_w, ry, time_w, APP_ROW, format_app_time(ms, MIN_APP_MS), F_UI, tc, "r")
+
+    def _view_all_row(self, c: Canvas, ry: float, hidden: int, visible: bool) -> None:
+        """The last row of MOST USED: "··· +7 apps" and "View all", which brings up All apps."""
+        t = self.theme
+        key = ("all-open",)
+        if visible:
+            self._hit(key, 0, ry, CW - 6, APP_ROW)
+        for i in range(3):
+            c.circle(PAD + 6 + i * 4.5, ry + 9, 1.2, t.t3)
+        c.text(PAD + 22, ry, 200, APP_ROW, f"+{hidden} apps", F_UI, t.t3)
+        label = "View all"
+        w = c.measure(label, F_UI)
+        if self.hover == key and self.menu is None:
+            c.frame(RIGHT - w - 6, ry + 1, w + 12, APP_ROW - 2, t.hover, radius=6)
+        c.text(RIGHT - 60, ry, 60, APP_ROW, label, F_UI, t.acc, "r")
+
+    # ------------------------------------------------------------- all apps
+
+    def all_rows(self) -> list[tuple[AppRow, int]]:
+        """Every app of this day or week with its time; only the hovered bar's apps while one is."""
+        apps = self.snap.apps
+        if self.bar is None:
+            return [(a, a.ms) for a in apps]
+        by_app = self.snap.buckets[self.bar].by_app
+        rows = [(a, by_app[a.exe]) for a in apps if by_app.get(a.exe, 0) > 0]
+        rows.sort(key=lambda r: (-r[1], r[0].name.lower()))
+        return rows
+
+    def _bar_when(self, i: int) -> str:
+        b = self.snap.buckets[i]
+        return f"{b.start:%H}:00" if self.snap.kind == "day" else f"{b.start:%a} {b.start.day} {b.start:%b}"
+
+    def open_all_apps(self) -> None:
+        if self.all_apps:
+            return
+        self.all_apps = True
+        self._panel_closing = False
+        self.all_scroll = 0
+        self._list_key = self.bar
+        self._list_from = self._list_shown = []
+        self._panel_anim.start(self.clock())
+        self._set_hover(None, None)
+        self.host.invalidate()
+
+    def close_all_apps(self) -> None:
+        if not self.all_apps:
+            return
+        self.all_apps = False
+        self._panel_closing = True
+        self._panel_anim.start(self.clock())
+        self._set_hover(None, None)
+        self.host.invalidate()
+
+    def _paint_all_apps(self, c: Canvas) -> None:
+        """All apps: rises from where MOST USED is to just under the chart, flush, no border."""
+        t = self.theme
+        now = self.clock()
+        p = self._panel_anim.progress(now)
+        if self._panel_closing and p >= 1:
+            self._panel_closing = False
+            return
+        e = ease_out(p)
+        start = self._apps_hy - 2
+        top = lerp(PANEL_TOP, start, e) if self._panel_closing else lerp(start, PANEL_TOP, e)
+        bottom = FOOT_Y
+        c.rect(0, top, CW, bottom - top, t.bg)
+        self._hit(("panel",), 0, top, CW, bottom - top)
+
+        rows = self.all_rows()
+        if self.bar != self._list_key:
+            self._list_from = self._list_shown or rows
+            self._list_key = self.bar
+            self._list_anim.start(now)
+            self.all_scroll = 0
+        self._list_shown = rows
+
+        y = top + 2
+        if self.bar is None:
+            heading = f"ALL APPS · {len(rows)}"
+        else:
+            heading = f"ALL APPS · {self._bar_when(self.bar).upper()} · {len(rows)}"
+        c.text(PAD, y, 280, 12, heading, F_HEAD, t.t3)
+        self._button(c, ("all-close",), RIGHT - 18, y - 4, 20, 18)
+        c.polyline([(RIGHT - 12, y + 3), (RIGHT - 8, y + 7), (RIGHT - 4, y + 3)], t.acc, 1.4)
+
+        y0 = y + 15
+        self.all_fit = fit = max(1, int((bottom - 2 - y0) // APP_ROW))
+        self.all_scroll = max(0, min(self.all_scroll, max(0, len(rows) - fit)))
+        menu_exe = self.menu.exe if isinstance(self.menu, (AppMenu, IconPanel)) else None
+        k = self._list_anim.progress(now)
+        c.push_clip(0, y0, CW, bottom - 2 - y0)
+        if k >= 1:
+            for i, (app, ms) in enumerate(rows[self.all_scroll: self.all_scroll + fit + 1]):
+                ry = y0 + i * APP_ROW
+                if i < fit and p >= 1 and not self._panel_closing:
+                    self._hit(("app", app.exe), 0, ry, CW - 6, APP_ROW)
+                self._app_row(c, app, ms, ry, menu_exe)
+        else:
+            self._paint_list_change(c, self._list_from, rows, ease_in_out(k), y0)
+        c.pop_clip()
+        if not rows:
+            c.text(PAD, y0, 300, APP_ROW, "No apps here", F_UI, t.t3)
+        if len(rows) > fit and k >= 1:
+            track = fit * APP_ROW
+            thumb = max(12, track * fit / len(rows))
+            span = len(rows) - fit
+            ty = y0 + (track - thumb) * (self.all_scroll / span if span else 0)
+            c.rect(CW - 4, ty, 2, thumb, t.t3, alpha=0.6, radius=1)
+
+    def _paint_list_change(self, c: Canvas, old: list[tuple[AppRow, int]], new: list[tuple[AppRow, int]],
+                           e: float, y0: float) -> None:
+        """Apps that go fade out where they were; apps that stay slide to their new place (their time
+        switches halfway); apps that come fade in at theirs."""
+        t = self.theme
+        before = {a.exe: (i, ms) for i, (a, ms) in enumerate(old)}
+        after = {a.exe: i for i, (a, _) in enumerate(new)}
+
+        def faded(app, ms, ry, fade):
+            c.rect(0, ry, CW - 6, APP_ROW, t.bg)
+            self._app_row(c, app, ms, ry, None, live=False)
+            if fade > 0:
+                c.rect(0, ry, CW - 6, APP_ROW, t.bg, alpha=min(1.0, fade))
+
+        for app, ms in old:
+            if app.exe not in after:
+                faded(app, ms, y0 + before[app.exe][0] * APP_ROW - 4 * e, e)
+        for i, (app, ms) in enumerate(new):
+            if app.exe not in before:
+                faded(app, ms, y0 + i * APP_ROW + 4 * (1 - e), 1 - e)
+        for i, (app, ms) in enumerate(new):
+            if app.exe in before:
+                j, old_ms = before[app.exe]
+                faded(app, old_ms if e < 0.5 else ms, lerp(y0 + j * APP_ROW, y0 + i * APP_ROW, e), 0)
 
     # ---------------------------------------------------------------- footer
 
@@ -919,10 +1097,17 @@ class ScreenTimeView:
         # The app's icon at the right end: click it (or drop / paste an image) for the icon panel.
         ikey = ("am-icon",)
         self._hit(ikey, x + w - 22, y + 1, 20, 18)
-        if self.hover == ikey:
-            c.rect(x + w - 22, y + 1, 20, 18, t.off, radius=5)
+        lit = self.hover == ikey
+        fill = mix(t.pop, t.t1, 0.12)
+        if lit:  # D3: a light fill behind the icon and a small amber pencil badge, only on hover
+            c.rect(x + w - 23, y, 22, 20, fill, radius=5)
         if not c.icon(m.exe, x + w - 20, y + 2, 16):
             c.frame(x + w - 18, y + 5, 10, 10, t.t3, radius=2)
+        if lit:
+            bx, by = x + w - 5, y + 16
+            c.circle(bx, by, 4.8, fill)
+            c.circle(bx, by, 4.0, t.acc)
+            c.line(bx - 1.8, by + 1.8, bx + 1.8, by - 1.8, t.pop, 1.3)
         if m.focus:
             cx = x + 6 + min(nw - 10, c.measure(text[: m.name_field.caret], F_UI))
             c.line(cx + 0.5, y + 4, cx + 0.5, y + 16, t.t1, 1)
@@ -1399,6 +1584,12 @@ class ScreenTimeView:
             if bar is not None:
                 self._bar_anim.start(self.clock())
             self._start_cat_anim()
+            if self.all_apps:  # the All apps list changes to that bar's apps (or back to all)
+                self._list_from = self._list_shown or self.all_rows()
+                self._list_key = bar
+                self._list_anim.start(self.clock())
+                self.all_scroll = 0
+            self.host.invalidate()
         if key != self.hover:
             self.hover = key
             if key and key[0] == "app" and self.menu is None and key[1] != self._hint_app:
@@ -1444,6 +1635,10 @@ class ScreenTimeView:
         elif kind == "more":
             self.expanded = not self.expanded
             self.scroll = 0
+        elif kind == "all-open":
+            self.open_all_apps()
+        elif kind == "all-close":
+            self.close_all_apps()
         elif kind == "settings":
             self.page = "settings"
             self._set_hover(None, None)
@@ -1534,8 +1729,12 @@ class ScreenTimeView:
         self.host.invalidate()
 
     def wheel(self, notches: float) -> None:
-        if self.expanded and self.page == "main" and self.menu is None:
-            n = len(self.visible_apps())
+        if self.all_apps and self.page == "main" and self.menu is None:
+            n = len(self.all_rows())
+            self.all_scroll = max(0, min(max(0, n - self.all_fit), self.all_scroll - round(notches * 2)))
+            self.host.invalidate()
+        elif self.expanded and self.page == "main" and self.menu is None:
+            n = self._list_items()
             self.scroll = max(0, min(max(0, n - self.rows_fit), self.scroll - round(notches * 2)))
             self.host.invalidate()
 
@@ -1588,6 +1787,8 @@ class ScreenTimeView:
                 self.page = "main"
             elif self.page in ("whatsnew", "notes"):
                 self.page = "settings"
+            elif self.all_apps:
+                self.close_all_apps()
             elif self.filter:
                 self.filter = None
             self.host.invalidate()
@@ -1629,6 +1830,7 @@ class ScreenTimeView:
             sunday = self.monday + timedelta(days=6)
             self.day = min(self.today, sunday) if self.monday <= self.today else sunday
         self.bar = None
+        self.all_scroll = 0
         self.reload()
 
     def step(self, delta: int) -> None:
@@ -1641,6 +1843,7 @@ class ScreenTimeView:
             else:
                 self.day = self.monday + timedelta(days=6) if delta < 0 else self.monday
         self.bar = None
+        self.all_scroll = 0
         self.reload()
 
     def set_theme(self, name: str) -> None:

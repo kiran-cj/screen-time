@@ -6,7 +6,7 @@ import pytest
 from screentime.report import local_day_bounds
 from screentime.storage import Storage
 from screentime.tracker import Reason, Span, State, StateChange
-from screentime.uidata import EditError, UiData, format_minutes, normalise_hex, week_start
+from screentime.uidata import EditError, UiData, format_app_time, format_minutes, normalise_hex, week_start
 
 DAY = date(2026, 12, 15)  # a Tuesday
 START, END = local_day_bounds(DAY)
@@ -58,6 +58,8 @@ def test_day_view_hours_categories_and_apps(store, ui):
     assert v.buckets[9].active_ms == HOUR
     assert v.buckets[9].by_category == {"Development": 30 * MIN, "Browsing": 30 * MIN}
     assert v.buckets[10].by_category == {"Browsing": 15 * MIN, "Other": 15 * MIN}
+    assert v.buckets[9].by_app == {"code.exe": 30 * MIN, "chrome.exe": 30 * MIN}
+    assert v.buckets[10].by_app == {"chrome.exe": 15 * MIN, "mystery.exe": 15 * MIN}
     assert v.buckets[11].active_ms == 0  # background audio never counts
     assert v.total_ms == 90 * MIN
     assert [a.exe for a in v.apps] == ["chrome.exe", "code.exe", "mystery.exe"]
@@ -176,6 +178,8 @@ def test_schema_v1_database_is_upgraded(tmp_path):
 def test_helpers():
     assert format_minutes(64 * MIN) == "1h 4m"
     assert format_minutes(0) == "0m"
+    assert format_app_time(95_000) == "1m 35s" and format_app_time(42_000) == "42s"
+    assert format_app_time(2 * MIN) == "2m" and format_app_time(64 * MIN) == "1h 4m"
     assert normalise_hex(" #a1b2c3 ") == "#A1B2C3"
     with pytest.raises(EditError):
         normalise_hex("#12345")
