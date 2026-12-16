@@ -285,10 +285,15 @@ def test_footer_hint_waits_between_showings(env):
 
 
 def test_settings_page(env):
+    from screentime import __version__
+
     view, host, _ = env
     click(view, ("settings",))
     texts = paint(view)
-    assert "Start with Windows" in texts and any(t.startswith("Data: ") for t in texts)
+    assert "Start with Windows" in texts and not any(t.startswith("Data: ") for t in texts)
+    assert f"v{__version__}" in texts and "Release notes" in texts and "Raw data" in texts
+    click(view, ("raw-data",))
+    assert host.opened == ["data-folder"]
     click(view, ("pause",))
     assert host.pause_requests == 1
     click(view, ("autostart",))
@@ -311,23 +316,26 @@ def test_updates_section_follows_the_tracker(env):
     view, host, clock = env
     click(view, ("settings",))
     texts = paint(view)
-    assert f"Version {__version__}" in texts and "Last checked: never" in texts
+    # CJ, Dec 16: the version shows only in the footer; the Updates row shows the status.
+    assert f"Version {__version__}" not in texts and texts.count(f"v{__version__}") == 1
+    assert "Not checked yet" in texts and "Check now" in texts and "What's new" not in texts
     click(view, ("upd-check",))
     assert host.update_requests == ["check"] and "Checking…" in paint(view)
     view.update_changed(UpdateState(status="available", latest=RELEASE, checked_ms=1))
     texts = paint(view)
-    assert "9.9.9 is out (15 Dec) · 10.2 MB" in texts and "What's new" in texts and "Install" in texts
+    assert "9.9.9 is available" in texts and "Out 15 Dec · 10.2 MB" in texts
+    assert "What's new" in texts and "Install" in texts
     view.update_changed(UpdateState(status="downloading", latest=RELEASE, done=4_300_000, total=10_200_000))
     assert "4.3 of 10.2 MB" in paint(view)
     click(view, ("upd-cancel",))
     view.update_changed(UpdateState(status="ready", latest=RELEASE))
-    assert "9.9.9 is downloaded · Screen Time will restart" in paint(view)
+    assert "9.9.9 is ready" in paint(view) and "Screen Time will restart" in paint(view)
     click(view, ("upd-install",))
     assert host.update_requests == ["check", "cancel", "install"]
     view.update_changed(UpdateState(status="error", error="Couldn't reach GitHub · no internet?"))
     assert "Try again" in paint(view)
     host.running = False
-    assert "Start Screen Time to check for updates" in paint(view)
+    assert "Start Screen Time to check" in paint(view)
 
 
 def test_update_automatically_switch(env):
@@ -351,7 +359,7 @@ def test_whats_new_page_and_settings_dot(env):
     texts = paint(view)
     assert view.page == "whatsnew" and "VERSION 9.9.9" in texts and "Apps show their real names." in texts
     assert "Install 9.9.9" in texts
-    click(view, ("upd-page",))
+    click(view, ("upd-page", "new"))
     assert host.opened == ["https://github.com/r/tag/v9.9.9"]
     view.key("esc")
     assert view.page == "settings"
@@ -684,3 +692,71 @@ def test_app_menu_icon_lights_up_under_the_mouse(env):
     view.mouse_move(*center(view, ("am-icon",)))
     view.paint(Circles())
     assert calls
+
+
+def test_installed_line_then_checked(env):
+    """CJ, Dec 16: after an update, "Installed 12m ago" (minutes for the first hour, then hours);
+    after 24 hours the usual "Checked … ago"."""
+    from screentime.updates import UpdateState
+
+    view, host, _ = env
+    click(view, ("settings",))
+    now = host.now_ms()
+    cases = ((now - 12 * 60_000, "Installed 12m ago"), (now - 190 * 60_000, "Installed 3h ago"),
+             (now - 25 * 3600_000, "Checked 2m ago"))
+    for installed, line in cases:
+        view.update_changed(UpdateState(status="uptodate", checked_ms=now - 120_000, installed_ms=installed))
+        texts = paint(view)
+        assert "Latest version" in texts and line in texts and "What's new" not in texts, line
+
+
+def test_check_now_reuses_a_recent_answer_and_plays_the_easter_egg_once(env):
+    from screentime.view import CHECK_REUSE_MS, EGG_TEXT
+
+    view, host, clock = env
+    click(view, ("settings",))
+    assert EGG_TEXT not in paint(view)
+    for _ in range(3):
+        click(view, ("upd-check",))
+        clock[0] += 500
+        view.update_changed(view.update)  # the tracker answered
+    assert host.update_requests == ["check"]  # no GitHub spam
+    assert view._egg_t0 is not None
+    clock[0] += 400
+    assert EGG_TEXT in paint(view)
+    clock[0] += 5000
+    view.tick()
+    assert EGG_TEXT not in paint(view) and "Raw data" in paint(view)
+    clock[0] += CHECK_REUSE_MS
+    for _ in range(3):
+        click(view, ("upd-check",))
+        clock[0] += 300
+        view.update_changed(view.update)
+    assert host.update_requests == ["check", "check"] and view._egg_t0 is None  # once per opening
+
+
+def test_release_notes_page_and_easter_egg_hint(env):
+    """The footer's Release notes shows the running version's own notes. Easter eggs only say
+    "New easter egg added." until Hint is pressed (CJ, Dec 16)."""
+    from screentime import __version__
+    from screentime.updates import UpdateState
+
+    view, host, _ = env
+    click(view, ("settings",))
+    click(view, ("release-notes",))
+    texts = paint(view)
+    assert view.page == "notes" and "Release notes" in texts
+    assert "Notes for this version show up after the next check." in texts
+    mine = dict(RELEASE, version=__version__, notes=[
+        "Settings shows when the app updated.", "New easter egg added. <!-- egg: press Check now a lot -->"])
+    view.update_changed(UpdateState(status="uptodate", checked_ms=1, installed=mine))
+    texts = paint(view)
+    assert f"VERSION {__version__}" in texts and "New easter egg added." in texts and "Hint" in texts
+    assert not any("press Check now" in t for t in texts)
+    click(view, ("egg-hint", "press Check now a lot"))
+    texts = paint(view)
+    assert "Hint: press Check now a lot" in texts and "Hint" not in texts
+    click(view, ("upd-page", "mine"))
+    assert host.opened == [RELEASE["page"]]
+    view.key("esc")
+    assert view.page == "settings"

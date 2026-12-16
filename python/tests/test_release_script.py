@@ -76,3 +76,15 @@ def test_whats_new_block_round_trips_through_the_app():
     block = release.whats_new_block(items)
     assert whats_new(block + "## What's Changed\n* Something by @a in https://x/1") == items
     assert release.whats_new_block([]) == ""
+
+
+def test_easter_eggs_and_feature_tags_in_the_release_notes():
+    from screentime.updates import note_parts, note_tag, whats_new
+
+    items = ["Bigger icons [tag: Icons]", "Easter egg: in Settings, press Check now a few times"]
+    block = release.whats_new_block(items)
+    egg = "<!-- egg: in Settings, press Check now a few times -->"
+    assert egg in block and "press Check now" not in block.replace(egg, "")
+    parsed = whats_new(block)
+    assert note_tag(parsed[0]) == "icons" and note_parts(parsed[0]) == ("Bigger icons", None)
+    assert note_parts(parsed[1]) == ("New easter egg added.", "in Settings, press Check now a few times")

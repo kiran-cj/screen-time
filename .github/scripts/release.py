@@ -83,11 +83,33 @@ def whats_new_from_input(text: str) -> list[str]:
     return [part.strip(" -*") for part in text.split(";") if part.strip(" -*")]
 
 
+FEATURE_TAG = re.compile(r"\s*\[tag:\s*([\w.-]+)\s*\]\s*$", re.I)
+EASTER_EGG = re.compile(r"^easter egg:\s*(.+)$", re.I)
+
+
+def release_item(item: str) -> str:
+    """A PR's What's new bullet as it goes into the release notes.
+
+    - "Easter egg: <hint>" becomes "New easter egg added." with the hint hidden in a comment:
+      the notes never explain an easter egg, the app reveals the hint on request (CJ, Dec 16).
+    - A trailing "[tag: name]" becomes a hidden feature tag. When the app combines the notes of
+      several versions, only the newest bullet per tag shows, so a change revised later shows once.
+    """
+    tag = ""
+    if m := FEATURE_TAG.search(item):
+        tag = f" <!-- tag: {m.group(1).lower()} -->"
+        item = item[:m.start()].rstrip()
+    if m := EASTER_EGG.match(item):
+        hint = m.group(1).replace("-->", "").strip()
+        return f"New easter egg added. <!-- egg: {hint} -->{tag}"
+    return item + tag
+
+
 def whats_new_block(items: list[str]) -> str:
     """Markdown for the top of the release notes. The app reads the part between the markers."""
     if not items:
         return ""
-    bullets = "\n".join(f"- {item}" for item in items)
+    bullets = "\n".join(f"- {release_item(item)}" for item in items)
     return f"## What's new\n\n<!-- whats-new -->\n{bullets}\n<!-- /whats-new -->\n\n"
 
 

@@ -72,8 +72,9 @@ def opener_for(release_json, exe=b"new exe", fail=False):
         calls.append(request.full_url)
         if fail:
             raise OSError("offline")
-        if request.full_url == updates.LATEST_URL:
-            return FakeResponse(json.dumps(release_json).encode())
+        if request.full_url == updates.LIST_URL:
+            listed = release_json if isinstance(release_json, list) else [release_json]
+            return FakeResponse(json.dumps(listed).encode())
         return FakeResponse(exe)
 
     opener.calls = calls
@@ -201,7 +202,7 @@ def test_from_source_nothing_is_downloaded(tmp_path):
     u, _, _ = make(tmp_path, opener, frozen=False)
     u.tick(ms(2026, 12, 15, 9, 0), auto=True)
     run(u)
-    assert u.state.status == AVAILABLE and opener.calls == [updates.LATEST_URL]
+    assert u.state.status == AVAILABLE and opener.calls == [updates.LIST_URL]
     u.install()
     assert not u.busy
 
@@ -253,3 +254,38 @@ def test_swap_puts_the_old_exe_back_when_the_new_one_is_missing(tmp_path):
     with pytest.raises(OSError):
         updates.swap(exe)
     assert exe.read_bytes() == b"old"
+
+
+def test_notes_of_skipped_versions_are_combined_newest_per_tag():
+    """CJ, Dec 16: several versions behind -> one What's new list; a change revised later shows
+    once, as revised (hidden feature tags)."""
+    def body(*items):
+        bullets = "\n".join(f"- {i}" for i in items)
+        return f"## What's new\n\n<!-- whats-new -->\n{bullets}\n<!-- /whats-new -->\n"
+
+    data = [
+        api(tag="v99.0.2", body=body("Bigger icons. <!-- tag: icons -->", "Faster start.")),
+        api(tag="v99.0.1", body=body("Icons in the menu. <!-- tag: icons -->",
+                                     "New easter egg added. <!-- egg: press it -->")),
+        api(tag="v99.0.0", body=body("Old thing you already have.")),
+        api(tag="v99.0.3-beta", body=body("Odd tag")),
+    ]
+    latest, installed = updates.pick_releases(data, current="99.0.0")
+    assert latest.version == "99.0.2"
+    assert latest.notes == ["Bigger icons.", "Faster start.", "New easter egg added. <!-- egg: press it -->"]
+    assert latest.own_notes == ["Bigger icons.", "Faster start."]
+    assert installed.version == "99.0.0" and installed.notes == ["Old thing you already have."]
+    assert updates.note_parts(latest.notes[2]) == ("New easter egg added.", "press it")
+    latest, installed = updates.pick_releases(data, current="99.0.2")
+    assert installed.notes == ["Bigger icons.", "Faster start."]
+
+
+def test_state_after_an_update_keeps_the_new_versions_notes(tmp_path):
+    path = tmp_path / "update.json"
+    rel = updates.release_from_api(api(tag=f"v{__version__}"))
+    rel.own_notes, rel.notes = ["Just this version."], ["Combined.", "Just this version."]
+    from dataclasses import asdict
+    UpdateState(status=READY, current="0.0.1", latest=asdict(rel), checked_ms=5).save(path)
+    state = UpdateState.load(path)
+    assert state.checked_ms == 5 and state.installed_ms > 0 and state.latest is None
+    assert state.installed_release.notes == ["Just this version."]

@@ -83,6 +83,15 @@ HINT_MAX = 3
 DISCO_MS = 3000
 DISCO_FRAME_MS = 130
 HINT_TEXT = "Right-click to edit app"
+CHECK_REUSE_MS = 10_000
+"""Check now presses this soon after the last one reuse its answer instead of asking GitHub again."""
+EGG_PRESSES, EGG_WINDOW_MS = 3, 5_000
+"""Pressing Check now this many times within this long plays the Check now easter egg."""
+EGG_IN_MS, EGG_HOLD_MS = HINT_IN_MS, 3_500
+EGG_TEXT = "Kalikkatheda Polayadi Mone"
+SETTINGS_FOOT_H = 30
+INSTALLED_FOR_MS = 24 * 3600_000
+"""How long Settings says "Installed 12m ago" after an update, before "Checked …" again."""
 MIN_APP_MS = 2 * 60_000
 PANEL_MS = 250
 """How long the All apps list takes to slide up over Categories (and back down)."""
@@ -110,6 +119,8 @@ class Host(Protocol):
         """Ask the tracker to ``check``, ``install`` or ``cancel``, or say ``settings`` changed."""
     def can_install(self) -> bool: ...
     def open_url(self, url: str) -> None: ...
+    def open_data_folder(self) -> None:
+        """Show the folder that holds the database in File Explorer."""
     def window_size(self) -> SizeInfo: ...
     def set_window_size(self, action: str) -> None:
         """``bigger``, ``smaller`` or ``auto`` (see :mod:`screentime.winsize`)."""
@@ -252,10 +263,11 @@ def wrap(c: Canvas, text: str, font: Font, width: float) -> list[str]:
 @dataclass
 class UpdateRow:
     """What the Updates row shows for a given state."""
+    title: str
+    """Left side: the status (CJ, Dec 16: the version itself only shows in the footer)."""
     buttons: list[tuple[str, str]]
     """(label, action) from right to left; action is a click key."""
     sub: str
-    busy_text: str = ""
     error: bool = False
     progress: tuple[int, int] | None = None
 
@@ -264,37 +276,39 @@ def update_row(state: upd.UpdateState, tracker: bool, can_install: bool, now_ms:
                pending: str | None = None) -> UpdateRow:
     status = pending or state.status
     rel = state.release
+    check = ("Check now", "upd-check")
     if not tracker:
-        return UpdateRow([], "Start Screen Time to check for updates")
+        return UpdateRow("Can't check", [], "Start Screen Time to check")
     if status == upd.CHECKING:
-        return UpdateRow([], "Asking GitHub for the latest release", busy_text="Checking…")
+        return UpdateRow("Checking…", [], "Asking GitHub for the latest release")
     if status == upd.INSTALLING:
-        return UpdateRow([], f"Installing {rel.version if rel else 'the update'}", busy_text="Restarting…")
-    # "What's new" stays next to the main button until the new version is installed (CJ, Dec 16).
+        return UpdateRow(f"Installing {rel.version}" if rel else "Installing", [], "Screen Time will restart")
+    # "What's new" stays next to the main button until the new version is installed (CJ, Dec 16),
+    # and only shows while a newer version is there.
     notes = ("What's new", "upd-notes")
     if status == upd.DOWNLOADING and rel:
         total = state.total or rel.exe_size
-        return UpdateRow([("Cancel", "upd-cancel"), notes], "", progress=(state.done, total))
+        return UpdateRow(f"Downloading {rel.version}", [("Cancel", "upd-cancel"), notes], "",
+                         progress=(state.done, total))
     if status == upd.READY and rel:
-        sub = f"{rel.version} is downloaded · Screen Time will restart"
-        return UpdateRow([("Install now", "upd-install"), notes], sub)
+        return UpdateRow(f"{rel.version} is ready", [("Install now", "upd-install"), notes],
+                         "Screen Time will restart")
     if status == upd.AVAILABLE and rel:
-        out = f"{rel.version} is out"
-        if rel.published:
-            out += f" ({long_date(rel.published)[:-5]})"
+        parts = [f"Out {long_date(rel.published)[:-5]}"] if rel.published else []
         if can_install and rel.exe_size:
-            out += f" · {megabytes(rel.exe_size)}"
+            parts.append(megabytes(rel.exe_size))
         action = ("Install", "upd-install") if can_install else ("Open on GitHub", "upd-page")
-        return UpdateRow([action, notes], out)
+        return UpdateRow(f"{rel.version} is available", [action, notes], " · ".join(parts))
     if status == upd.ERROR:
         retry = "upd-install" if rel and can_install else "upd-check"
+        title = f"{rel.version} is available" if rel else "Couldn't check"
         buttons = [("Try again", retry)] + ([notes] if rel else [])
-        return UpdateRow(buttons, state.error or "Something went wrong", error=True)
-    if status == upd.UP_TO_DATE and state.checked_ms:
-        sub = f"You're up to date · checked {ago(now_ms, state.checked_ms)}"
-        return UpdateRow([("Check for updates", "upd-check")], sub)
-    last = f"Last checked {ago(now_ms, state.checked_ms)}" if state.checked_ms else "Last checked: never"
-    return UpdateRow([("Check for updates", "upd-check")], last)
+        return UpdateRow(title, buttons, state.error or "Something went wrong", error=True)
+    if state.installed_ms and 0 <= now_ms - state.installed_ms < INSTALLED_FOR_MS:
+        return UpdateRow("Latest version", [check], f"Installed {ago(now_ms, state.installed_ms)}")
+    if state.checked_ms:
+        return UpdateRow("Latest version", [check], f"Checked {ago(now_ms, state.checked_ms)}")
+    return UpdateRow("Not checked yet", [check], "Last checked: never")
 
 
 class ScreenTimeView:
@@ -359,6 +373,13 @@ class ScreenTimeView:
         self.update = host.update_state()
         self._upd_pending: tuple[str, float] | None = None
         """A status shown at once after a click, until the tracker's answer arrives."""
+        self._last_check: float | None = None
+        self._check_presses: list[float] = []
+        self._egg_t0: float | None = None
+        self._egg_played = False
+        """The Check now easter egg plays once per window opening."""
+        self._hints_shown: set[str] = set()
+        """Easter-egg hints the user revealed on the notes pages."""
 
     # ================================================================= data
 
@@ -432,7 +453,7 @@ class ScreenTimeView:
     def animating(self) -> bool:
         now = self.clock()
         return (self._bar_anim.running(now) or self._cat_anim.running(now) or self._seg_anim.running(now)
-                or self._hint_t0 is not None or self._disco_t0 is not None
+                or self._hint_t0 is not None or self._disco_t0 is not None or self._egg_t0 is not None
                 or (isinstance(self.menu, IconPanel) and self.menu.grow_t0 is not None)
                 or self._panel_anim.running(now) or self._list_anim.running(now))
 
@@ -445,6 +466,8 @@ class ScreenTimeView:
         if self._disco_t0 is not None and now - self._disco_t0 > DISCO_MS:
             self._disco_t0 = None
             self._start_cat_anim()
+        if self._egg_t0 is not None and now - self._egg_t0 > 2 * EGG_IN_MS + EGG_HOLD_MS:
+            self._egg_t0 = None
         hint_el = now - self._hint_t0 if self._hint_t0 is not None else -1
         holding = (HINT_IN_MS + 20 < hint_el < HINT_IN_MS + HINT_HOLD_MS
                    and not (self._bar_anim.running(now) or self._cat_anim.running(now)
@@ -481,7 +504,7 @@ class ScreenTimeView:
         if self.page == "settings":
             self._paint_settings(c)
             return
-        if self.page == "whatsnew":
+        if self.page in ("whatsnew", "notes"):
             self._paint_whats_new(c)
             return
         self._paint_header(c)
@@ -1321,7 +1344,43 @@ class ScreenTimeView:
 
         self._paint_updates(c, y + 16)
         c.line(PAD, CH - 30.5, RIGHT, CH - 30.5, t.line, 1)
-        c.text(PAD, CH - 28, CW - 2 * PAD, 20, f"Data: {self.host.db_path()}", F_SMALL, t.t3)
+        self._paint_settings_footer(c)
+
+    def _egg_offset(self) -> float:
+        """0..1: how far the Check now easter egg has pushed the Settings footer up."""
+        if self._egg_t0 is None:
+            return 0.0
+        el = self.clock() - self._egg_t0
+        if el < EGG_IN_MS:
+            return ease_out(el / EGG_IN_MS)
+        if el < EGG_IN_MS + EGG_HOLD_MS:
+            return 1.0
+        return max(0.0, 1 - ease_out((el - EGG_IN_MS - EGG_HOLD_MS) / EGG_IN_MS))
+
+    def _paint_settings_footer(self, c: Canvas) -> None:
+        """v0.3.1 · Release notes on the left, Raw data on the right (CJ, Dec 16)."""
+        t = self.theme
+        fh = SETTINGS_FOOT_H
+        off = self._egg_offset()
+        dy = -off * fh
+        c.push_clip(0, CH - fh, CW, fh)
+        y = CH - 26 + dy
+
+        def link(x: float, label: str, key: tuple) -> None:
+            bw = c.measure(label, F_SMALL) + 10
+            if off == 0:
+                self._button(c, key, x - 5, y, bw, 18)
+            c.text(x - 5, CH - 32 + dy, bw, 30, label, F_SMALL, t.t1 if self.hover == key else t.t2, "c")
+
+        ver = f"v{__version__}"
+        c.text(PAD, CH - 32 + dy, 100, 30, ver, F_SMALL, t.t3)
+        x = PAD + c.measure(ver, F_SMALL)
+        c.text(x, CH - 32 + dy, 20, 30, " · ", F_SMALL, t.t3)
+        link(x + c.measure(" · ", F_SMALL), "Release notes", ("release-notes",))
+        link(RIGHT - c.measure("Raw data", F_SMALL), "Raw data", ("raw-data",))
+        if off > 0:
+            c.text(PAD, CH - 32 + dy + fh, CW - 2 * PAD, 30, EGG_TEXT, F_UI, t.acc, "c")
+        c.pop_clip()
 
     def _paint_updates(self, c: Canvas, y: float) -> None:
         t = self.theme
@@ -1329,7 +1388,7 @@ class ScreenTimeView:
         y += 14
         row = update_row(self.update, self.host.tracker_running(), self.host.can_install(),
                          self.host.now_ms(), self._pending_status())
-        c.text(PAD, y, 200, 30, f"Version {__version__}", F_UI, t.t1)
+        c.text(PAD, y, 200, 30, row.title, F_UI, t.t1)
         right = RIGHT + 4
         for i, (label, action) in enumerate(row.buttons):
             bw = c.measure(label, F_UI) + 16
@@ -1337,8 +1396,6 @@ class ScreenTimeView:
             self._button(c, (action,), x, y + 6, bw, 18)
             c.text(x, y, bw, 30, label, F_UI, t.acc if i == 0 else t.t2, "c")
             right = x - 2
-        if row.busy_text:
-            c.text(RIGHT - 160, y, 160, 30, row.busy_text, F_UI, t.t3, "r")
         if row.progress is not None:
             done, total = row.progress
             frac = min(1.0, done / total) if total else 0.0
@@ -1356,42 +1413,72 @@ class ScreenTimeView:
         self._switch(c, ("auto-update",), y + 6, self.data.get_setting("auto_update") == "1", running)
 
     def _paint_whats_new(self, c: Canvas) -> None:
+        """What's new (the version to install, notes of every skipped version combined) or
+        Release notes (the running version's own notes)."""
         t = self.theme
+        mine = self.page == "notes"
         w = c.measure("‹ Back", F_UI) + 14
         self._button(c, ("back-settings",), PAD - 4, 7, w, 20)
         c.text(PAD - 4, 7, w, 20, "‹ Back", F_UI, t.acc, "c")
-        c.text(0, 7, CW, 20, "What's new", F_UI, t.t1, "c")
-        rel = self.update.release
+        c.text(0, 7, CW, 20, "Release notes" if mine else "What's new", F_UI, t.t1, "c")
+        rel = self.update.installed_release if mine else self.update.release
         if rel is None:
-            c.text(PAD, 40, CW - 2 * PAD, 20, "No new version right now.", F_UI, t.t3)
-            return
-        c.text(PAD, 40, 200, 12, f"VERSION {rel.version}", F_HEAD, t.t3)
-        if rel.published:
-            c.text(RIGHT - 160, 40, 160, 12, long_date(rel.published), F_SMALL, t.t3, "r")
-        y = 58.0
-        bottom = CH - 40
-        notes = rel.notes or ["No notes for this release."]
-        for item in notes:
-            lines = wrap(c, item, F_UI, CW - 2 * PAD - 16)
-            if y + 18 * len(lines) > bottom:
-                c.text(PAD + 14, y, 300, 18, "More on GitHub…", F_UI, t.t3)
-                break
-            if rel.notes:
-                c.circle(PAD + 4, y + 9, 2, t.acc)
-            for line in lines:
-                c.text(PAD + 14, y, CW - 2 * PAD - 14, 18, line, F_UI, t.t1 if rel.notes else t.t3)
-                y += 18
-            y += 4
+            empty = ("Notes for this version show up after the next check." if mine
+                     else "No new version right now.")
+            c.text(PAD, 40, CW - 2 * PAD, 20, empty, F_UI, t.t3)
+        else:
+            c.text(PAD, 40, 200, 12, f"VERSION {rel.version}", F_HEAD, t.t3)
+            when = long_date(rel.published) if rel.published else ""
+            if mine and self.update.installed_ms:
+                day = datetime.fromtimestamp(self.update.installed_ms / 1000).date().isoformat()
+                when = "Installed " + long_date(day)
+            if when:
+                c.text(RIGHT - 200, 40, 200, 12, when, F_SMALL, t.t3, "r")
+            self._paint_notes(c, rel.notes)
         c.line(PAD, CH - 34.5, RIGHT, CH - 34.5, t.line, 1)
         gw = c.measure("Full notes on GitHub ↗", F_UI) + 12
-        self._button(c, ("upd-page",), PAD - 6, CH - 26, gw, 18)
+        self._button(c, ("upd-page", "mine" if mine else "new"), PAD - 6, CH - 26, gw, 18)
         c.text(PAD - 6, CH - 32, gw, 30, "Full notes on GitHub ↗", F_UI, t.t2, "c")
         status = self._pending_status() or self.update.status
-        if self.host.can_install() and self.host.tracker_running() and status in (upd.AVAILABLE, upd.READY):
+        if (not mine and rel and self.host.can_install() and self.host.tracker_running()
+                and status in (upd.AVAILABLE, upd.READY)):
             label = "Install now" if status == upd.READY else f"Install {rel.version}"
             bw = c.measure(label, F_UI) + 16
             self._button(c, ("upd-install",), RIGHT - bw + 4, CH - 26, bw, 18)
             c.text(RIGHT - bw + 4, CH - 32, bw, 30, label, F_UI, t.acc, "c")
+
+    def _paint_notes(self, c: Canvas, notes: list[str]) -> None:
+        t = self.theme
+        y = 58.0
+        bottom = CH - 40
+        if not notes:
+            c.text(PAD + 14, y, 300, 18, "No notes for this release.", F_UI, t.t3)
+            return
+        tw = CW - 2 * PAD - 14
+        for item in notes:
+            text, hint = upd.note_parts(item)
+            if hint is not None:
+                text = "New easter egg added."  # never explained in the notes (CJ, Dec 16)
+            lines = wrap(c, text, F_UI, tw - 2)
+            shown = hint is not None and hint in self._hints_shown
+            extra = wrap(c, f"Hint: {hint}", F_UI, tw - 2) if shown else []
+            if y + 18 * (len(lines) + len(extra)) > bottom:
+                c.text(PAD + 14, y, 300, 18, "More on GitHub…", F_UI, t.t3)
+                return
+            c.circle(PAD + 4, y + 9, 2, t.acc)
+            for line in lines:
+                c.text(PAD + 14, y, tw, 18, line, F_UI, t.t1)
+                y += 18
+            if hint is not None and not shown:
+                key = ("egg-hint", hint)
+                hx = PAD + 14 + c.measure(lines[-1], F_UI) + 6
+                hw = c.measure("Hint", F_UI) + 12
+                self._button(c, key, hx, y - 18, hw, 18)
+                c.text(hx, y - 18, hw, 18, "Hint", F_UI, t.t1 if self.hover == key else t.t2, "c")
+            for line in extra:
+                c.text(PAD + 14, y, tw, 18, line, F_UI, t.t3)
+                y += 18
+            y += 4
 
     def _theme_toggle(self, c: Canvas, y: float) -> None:
         t = self.theme
@@ -1561,11 +1648,11 @@ class ScreenTimeView:
         elif kind == "back-settings":
             self.page = "settings"
             self._set_hover(None, None)
-        elif kind in ("upd-check", "upd-install", "upd-cancel"):
+        elif kind == "upd-check":
+            self._check_now()
+        elif kind in ("upd-install", "upd-cancel"):
             what = kind.removeprefix("upd-")
-            if what == "check":
-                self._upd_pending = (upd.CHECKING, self.clock())
-            elif what == "install" and self.update.status != upd.READY:
+            if what == "install" and self.update.status != upd.READY:
                 self._upd_pending = (upd.DOWNLOADING, self.clock())
             self.host.update_request(what)
             if self.page == "whatsnew":
@@ -1574,8 +1661,16 @@ class ScreenTimeView:
         elif kind == "upd-notes":
             self.page = "whatsnew"
             self._set_hover(None, None)
+        elif kind == "release-notes":
+            self.page = "notes"
+            self._set_hover(None, None)
+        elif kind == "raw-data":
+            self.host.open_data_folder()
+        elif kind == "egg-hint":
+            self._hints_shown.add(key[1])
         elif kind == "upd-page":
-            rel = self.update.release
+            mine = len(key) > 1 and key[1] == "mine"
+            rel = self.update.installed_release if mine else self.update.release
             self.host.open_url(rel.page if rel else upd.RELEASES_URL)
         elif kind == "auto-update":
             on = self.data.get_setting("auto_update") == "1"
@@ -1592,6 +1687,20 @@ class ScreenTimeView:
             self._pending_pause = not current
             self.host.toggle_pause()
         self.host.invalidate()
+
+    def _check_now(self) -> None:
+        """Check now: asks the tracker, unless it was pressed moments ago (then that answer
+        stands). Pressing it quickly a few times plays the easter egg once per window opening."""
+        now = self.clock()
+        self._check_presses = [p for p in self._check_presses if now - p < EGG_WINDOW_MS] + [now]
+        if len(self._check_presses) >= EGG_PRESSES and not self._egg_played:
+            self._egg_played = True
+            self._egg_t0 = now
+            self._check_presses = []
+        if self._last_check is None or now - self._last_check >= CHECK_REUSE_MS:
+            self._last_check = now
+            self._upd_pending = (upd.CHECKING, now)
+            self.host.update_request("check")
 
     def _row_top(self, name: str) -> float:
         names = [c.name for c in self.cats]
@@ -1676,7 +1785,7 @@ class ScreenTimeView:
                 self.close_menu()
             elif self.page == "settings":
                 self.page = "main"
-            elif self.page == "whatsnew":
+            elif self.page in ("whatsnew", "notes"):
                 self.page = "settings"
             elif self.all_apps:
                 self.close_all_apps()
