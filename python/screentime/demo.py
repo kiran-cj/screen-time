@@ -119,6 +119,9 @@ class FakeHost:
     def open_url(self, url: str) -> None:
         self.opened.append(url)
 
+    def open_data_folder(self) -> None:
+        self.opened.append("data-folder")
+
     def window_size(self):
         from . import winsize
         from .view import CH, CW

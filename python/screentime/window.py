@@ -316,6 +316,11 @@ class ScreenTimeWindow:
         if url.startswith("https://"):
             os.startfile(url)  # noqa: S606 - opens the default browser
 
+    def open_data_folder(self) -> None:
+        folder = self.db.parent
+        if folder.is_dir():
+            os.startfile(folder)  # noqa: S606 - opens File Explorer there
+
     def icons_changed(self, exe: str) -> None:
         self.icons.forget(exe)
 

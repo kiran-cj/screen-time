@@ -32,7 +32,8 @@ from . import __version__
 log = logging.getLogger(__name__)
 
 REPO = "kiran-cj/screen-time"
-LATEST_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
+LIST_URL = f"https://api.github.com/repos/{REPO}/releases?per_page=30"
+"""Recent releases, newest first: enough to combine the notes of every version the user skipped."""
 RELEASES_URL = f"https://github.com/{REPO}/releases"
 ASSET_NAME = "ScreenTime.exe"
 CHECK_HOUR_UTC = 8
@@ -46,6 +47,12 @@ WHATS_NEW_END = "<!-- /whats-new -->"
 _VERSION = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 _GENERATED_ITEM = re.compile(r"^\* (.+?) by @[\w-]+ in https://\S+$")
 _BULLET = re.compile(r"^\s*[-*]\s+(.+?)\s*$")
+_TAG = re.compile(r"\s*<!--\s*tag:\s*([\w.-]+)\s*-->")
+"""A hidden feature tag on a What's new bullet: when versions are combined, only the newest
+bullet with a given tag is shown (CJ, Dec 16: a change revised later shows once, as revised)."""
+_EGG = re.compile(r"\s*<!--\s*egg:\s*(.*?)\s*-->")
+"""An easter egg's hint. The notes only say "New easter egg added." and the app reveals the hint
+when the user presses Hint (CJ, Dec 16: notes never explain an easter egg)."""
 
 # Statuses written to update.json.
 IDLE, CHECKING, UP_TO_DATE, AVAILABLE, DOWNLOADING, READY, INSTALLING, ERROR = (
@@ -78,6 +85,35 @@ def whats_new(body: str) -> list[str]:
     return [m.group(1) for line in body.splitlines() if (m := _GENERATED_ITEM.match(line.strip()))]
 
 
+def note_tag(item: str) -> str | None:
+    m = _TAG.search(item)
+    return m.group(1).lower() if m else None
+
+
+def note_parts(item: str) -> tuple[str, str | None]:
+    """A What's new bullet as (text to show, easter-egg hint or None)."""
+    m = _EGG.search(item)
+    hint = m.group(1) if m else None
+    text = _EGG.sub("", _TAG.sub("", item)).strip()
+    return text, hint
+
+
+def combine_notes(notes_newest_first: list[list[str]]) -> list[str]:
+    """One list from the notes of several versions, newest first. A bullet whose feature tag
+    already showed up in a newer version is dropped; the tag itself is not kept."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for notes in notes_newest_first:
+        for item in notes:
+            tag = note_tag(item)
+            if tag:
+                if tag in seen:
+                    continue
+                seen.add(tag)
+            out.append(_TAG.sub("", item).strip())
+    return out
+
+
 @dataclass
 class Release:
     version: str
@@ -88,6 +124,8 @@ class Release:
     exe_url: str = ""
     exe_size: int = 0
     sha256: str = ""
+    own_notes: list[str] | None = None
+    """This version's own notes, when :attr:`notes` combines several versions."""
 
 
 def release_from_api(data: dict) -> Release | None:
@@ -147,11 +185,21 @@ class UpdateState:
     done: int = 0
     total: int = 0
     error: str = ""
+    installed: dict | None = None
+    """The running version's :class:`Release` (its own notes), for the Release notes page."""
+    installed_ms: int = 0
+    """When this version replaced an older one; 0 when unknown (e.g. the first run)."""
     extra: dict = field(default_factory=dict)
 
     @property
     def release(self) -> Release | None:
         return Release(**self.latest) if self.latest else None
+
+    @property
+    def installed_release(self) -> Release | None:
+        if self.installed and self.installed.get("version") == self.current:
+            return Release(**self.installed)
+        return None
 
     @property
     def has_update(self) -> bool:
@@ -173,8 +221,18 @@ class UpdateState:
         if state is None:
             return cls()
         if state.current != __version__:
-            # Written by another version (we were just updated): keep only the timings.
-            return cls(checked_ms=state.checked_ms, attempt_ms=state.attempt_ms)
+            # Written by another version (we were just updated): keep the timings, note when the
+            # update happened and keep the notes of the version we became, when known.
+            new = cls(checked_ms=state.checked_ms, attempt_ms=state.attempt_ms,
+                      installed_ms=int(time.time() * 1000))
+            for known in (state.latest, state.installed):
+                if known and known.get("version") == __version__:
+                    rel = Release(**{k: v for k, v in known.items() if k in Release.__dataclass_fields__})
+                    if rel.own_notes is not None:
+                        rel.notes, rel.own_notes = rel.own_notes, None
+                    new.installed = asdict(rel)
+                    break
+            return new
         return state
 
     def save(self, path: Path) -> None:
@@ -204,9 +262,31 @@ def _request(url: str, accept: str) -> urllib.request.Request:
     })
 
 
-def fetch_latest(opener=urllib.request.urlopen) -> Release | None:
-    with opener(_request(LATEST_URL, "application/vnd.github+json"), timeout=TIMEOUT_S) as resp:
-        return release_from_api(json.loads(resp.read().decode("utf-8")))
+def pick_releases(data: list, current: str = __version__) -> tuple[Release | None, Release | None]:
+    """From GitHub's release list: (the newest release, with the notes of every version after
+    ``current`` combined; the release of ``current`` itself, or None when not listed)."""
+    releases = [r for r in (release_from_api(d) for d in data if isinstance(d, dict)) if r]
+    releases.sort(key=lambda r: parse_version(r.version), reverse=True)
+    installed = next((r for r in releases if r.version == current), None)
+    if not releases:
+        return None, installed
+    latest = releases[0]
+    if is_newer(latest.version, current):
+        skipped = [r.notes for r in releases if is_newer(r.version, current)]
+        latest.own_notes = [_TAG.sub("", n).strip() for n in latest.notes]
+        latest.notes = combine_notes(skipped)
+    else:
+        latest.notes = combine_notes([latest.notes])
+    if installed is not None:
+        installed.notes = combine_notes([installed.notes])
+    return latest, installed
+
+
+def fetch_latest(opener=urllib.request.urlopen) -> tuple[Release | None, Release | None]:
+    """Ask GitHub for its recent releases: (latest, the running version's release)."""
+    with opener(_request(LIST_URL, "application/vnd.github+json"), timeout=TIMEOUT_S) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return pick_releases(data if isinstance(data, list) else [])
 
 
 class Cancelled(Exception):
@@ -378,11 +458,13 @@ class Updater:
         now = self.clock()
         self._set(status=CHECKING, error="", **({"attempt_ms": now} if automatic else {}))
         try:
-            release = fetch_latest(self.opener)
+            release, installed = fetch_latest(self.opener)
         except Exception as exc:  # noqa: BLE001 - any failure is shown as "couldn't reach GitHub"
             log.warning("Update check failed: %s", exc)
             self._set(status=ERROR, error="Couldn't reach GitHub · no internet?")
             return
+        if installed is not None:
+            self._set(installed=asdict(installed))
         if release is None or not is_newer(release.version, __version__):
             self._set(status=UP_TO_DATE, latest=None, checked_ms=self.clock())
             return
