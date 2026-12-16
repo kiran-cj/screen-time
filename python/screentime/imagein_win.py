@@ -71,6 +71,7 @@ for fn, args, res in [
     (user32.IsClipboardFormatAvailable, [wintypes.UINT], wintypes.BOOL),
     (user32.RegisterClipboardFormatW, [wintypes.LPCWSTR], wintypes.UINT),
     (user32.ScreenToClient, [wintypes.HWND, ctypes.POINTER(wintypes.POINT)], wintypes.BOOL),
+    (user32.GetCursorPos, [ctypes.POINTER(wintypes.POINT)], wintypes.BOOL),
     (kernel32.GlobalLock, [P], P),
     (kernel32.GlobalUnlock, [P], wintypes.BOOL),
     (kernel32.GlobalSize, [P], ctypes.c_size_t),
@@ -285,8 +286,12 @@ class DropTarget:
         return E_NOINTERFACE
 
     def _where(self, args):
-        sx, sy = _point(args)
-        pt = wintypes.POINT(sx, sy)
+        # The point OLE hands over can be in another DPI scale than this per-monitor-aware window
+        # (the drag source's), which put drops on an app row somewhere else (CJ, Dec 16). The
+        # cursor position read here is always in this window's own pixels, like ScreenToClient.
+        pt = wintypes.POINT()
+        if not user32.GetCursorPos(ctypes.byref(pt)):
+            pt.x, pt.y = _point(args)
         user32.ScreenToClient(self.hwnd, ctypes.byref(pt))
         return self.to_view(pt.x, pt.y)
 
@@ -326,9 +331,12 @@ class DropTarget:
             result = _from_formats(obj.get)
             x, y = self._where(rest[:-1])
             if result is None:
+                log.warning("Dropped something with no image we can read")
                 self.view.drag_leave()
             elif self.view.receive_image(result, x, y):
                 effect[0] = DROPEFFECT_COPY
+            else:
+                log.warning("Image dropped at (%.0f, %.0f), not on an app", x, y)
         except Exception:
             log.exception("drop failed")
         finally:

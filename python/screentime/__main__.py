@@ -66,16 +66,20 @@ def _run(db: Path, after_update: bool = False, open_window: bool = False) -> int
     from .storage import Storage
 
     db.parent.mkdir(parents=True, exist_ok=True)
+    # Started by an update: the old tracker is still closing, so wait for it.
+    if not acquire_single_instance(wait_s=30 if after_update else 0):
+        if after_update:
+            print("Screen Time is already running.", file=sys.stderr)
+            return 1
+        # Already tracking (started again from the Start menu or the exe): show the window.
+        return _window(db)
     logging.basicConfig(
         filename=db.with_suffix(".log"),
         level=logging.WARNING,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    # Started by an update: the old tracker is still closing, so wait for it.
-    if not acquire_single_instance(wait_s=30 if after_update else 0):
-        print("Screen Time is already running.", file=sys.stderr)
-        return 1
     _clean_up_update()
+    _start_menu_shortcut(db)
     try:
         from . import autostart
 
@@ -90,6 +94,20 @@ def _run(db: Path, after_update: bool = False, open_window: bool = False) -> int
         logging.exception("The tracker stopped with an error")
         raise
     return 0
+
+
+def _start_menu_shortcut(db: Path) -> None:
+    """ScreenTime.exe only: a "Screen Time" Start menu entry, so Windows search shows that name."""
+    from . import launch
+
+    if not launch.is_frozen():
+        return
+    from .shortcut import ensure
+
+    try:
+        ensure(Path(sys.executable), db)
+    except Exception:  # noqa: BLE001 - a missing shortcut must never stop the tracker
+        logging.exception("Could not check the Start menu shortcut")
 
 
 def _clean_up_update() -> None:

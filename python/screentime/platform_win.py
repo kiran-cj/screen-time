@@ -327,6 +327,10 @@ class WindowsHost:
         self._shutdown()
 
     def quit(self) -> None:
+        """Stop tracking and close the Screen Time window too, if it is open."""
+        window = user32.FindWindowW(WINDOW_CLASS, None)
+        if window:
+            user32.PostMessageW(window, WM_CLOSE, 0, 0)
         user32.PostMessageW(self.hwnd, WM_CLOSE, 0, 0)
 
     def _shutdown(self) -> None:
@@ -419,9 +423,7 @@ class WindowsHost:
                 log.exception("Could not put the old exe back")
             u.install_failed("Couldn't start the new version")
             return
-        if window:
-            user32.PostMessageW(window, WM_CLOSE, 0, 0)
-        self.quit()
+        self.quit()  # closes the window too
 
     def _note_path(self, exe: str | None) -> None:
         """Record an exe's path (for its icon) and its own name, once per exe per run."""
