@@ -7,7 +7,7 @@ import pytest
 from screentime.demo import FakeHost, make_demo_db
 from screentime.gfx import Canvas
 from screentime.storage import Storage
-from screentime.uidata import PALETTE, UiData
+from screentime.uidata import PALETTE, UiData, format_minutes
 from screentime.view import DISCO_MS, HINT_FIRST_MS, HINT_GAP_MS, HINT_TEXT, AppMenu, CatMenu, ScreenTimeView
 
 TODAY = date(2026, 12, 15)
@@ -104,6 +104,23 @@ def test_hover_bar_shows_tag_and_hour_values(env):
     assert scale == 3_600_000 and sum(values.values()) == view.snap.buckets[10].active_ms
     view.mouse_leave()
     assert view.bar is None
+
+
+def test_bar_tag_shows_idle_greyed_under_the_time(env):
+    view, _, clock = env
+    b = next(i for i, b in enumerate(view.snap.buckets) if b.idle_ms >= 60_000)
+    view.mouse_move(*center(view, ("bar", b)))
+    clock[0] += 1000
+    texts = paint(view)
+    idle = view.snap.buckets[b].idle_ms
+    assert f"{format_minutes(idle)} idle" in texts
+    click(view, ("seg", "week"))
+    view.mouse_move(*center(view, ("bar", 0)))
+    clock[0] += 1000
+    texts = paint(view)
+    day = view.snap.buckets[0]
+    assert f"Mon 14 Dec · {format_minutes(day.active_ms)}" in texts
+    assert f"{format_minutes(day.idle_ms)} idle" in texts
 
 
 def test_week_navigation_and_keyboard(env):
