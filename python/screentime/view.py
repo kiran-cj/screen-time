@@ -71,6 +71,9 @@ CHART_W = RIGHT - CHART_X
 CHART_TOP = 104
 CHART_H = 62
 CHART_BASE = CHART_TOP + CHART_H
+TAG_H1 = 18
+TAG_H2 = 30
+"""Height of the bar hover tag: one line, or two with the bar's idle time under it."""
 APP_ROW = 17
 
 HOVER_MS = 500
@@ -691,19 +694,24 @@ class ScreenTimeView:
             self._paint_tag(c, self.bar, scale)
 
     def _paint_tag(self, c: Canvas, i: int, scale: int) -> None:
+        """Hovered bar's tag: "11:00 · 24m" (Week: "Mon 14 Dec · 9h 0m"), its idle greyed under it."""
         t = self.theme
         b = self.snap.buckets[i]
         label = f"{self._bar_when(i)} · {format_minutes(b.active_ms)}"
-        w = c.measure(label, F_SMALL) + 14
+        idle = f"{format_minutes(b.idle_ms)} idle" if b.idle_ms >= 30_000 else ""
+        w = max(c.measure(label, F_SMALL), c.measure(idle, F_SMALL) if idle else 0) + 16
+        h = TAG_H2 if idle else TAG_H1
         x, bw = self.bar_rects()[i]
         bar_top = CHART_BASE - min(CHART_H, (b.active_ms + b.idle_ms) / scale * CHART_H)
         tx = x + bw + 4
         if tx + w > RIGHT + 4:
             tx = x - 4 - w
-        ty = min(max(bar_top - 2, CHART_TOP - 12), CHART_BASE - 15)
-        c.rect(tx + 0.5, ty + 1.5, w, 15, "#000000", alpha=t.shadow * 0.5, radius=7.5)
-        c.rect(tx, ty, w, 15, t.pop, radius=7.5)
-        c.text(tx, ty, w, 15, label, F_SMALL, t.t1, "c")
+        ty = min(max(bar_top - 2, CHART_TOP - 12), CHART_BASE - h)
+        c.rect(tx + 0.5, ty + 1.5, w, h, "#000000", alpha=t.shadow * 0.5, radius=6)
+        c.rect(tx, ty, w, h, t.pop, radius=6)
+        c.text(tx + 8, ty + 2, w - 16, 14, label, F_SMALL, t.t1)
+        if idle:
+            c.text(tx + 8, ty + 14, w - 16, 14, idle, F_SMALL, t.t3)
 
     # ------------------------------------------------------------ categories
 
