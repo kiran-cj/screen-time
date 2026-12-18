@@ -33,14 +33,18 @@ def main(argv: list[str] | None = None) -> int:
     win.add_argument("--db", type=Path, default=argparse.SUPPRESS, help="database file")
     auto = sub.add_parser("autostart", help="start the tracker when you sign in to Windows")
     auto.add_argument("mode", choices=["on", "off"])
+    clean = sub.add_parser("cleanup", help="hand old Search/Start/... time to the app before it again")
+    clean.add_argument("--db", type=Path, default=argparse.SUPPRESS, help="database file")
     args = parser.parse_args(argv)
 
-    if args.command in ("report", "autostart"):
+    if args.command in ("report", "autostart", "cleanup"):
         _ensure_console()
     if args.command == "report":
         return _report(args.db, args.date, args.wait)
     if args.command == "autostart":
         return _autostart(args.mode == "on")
+    if args.command == "cleanup":
+        return _cleanup(args.db)
     if args.command == "window":
         return _window(args.db)
     return _run(args.db, getattr(args, "after_update", False), getattr(args, "open_window", False))
@@ -168,6 +172,25 @@ def _report(db: Path, day: date, wait: bool) -> int:
             conn.close()
     if wait:
         input("\nPress Enter to close.")
+    return 0
+
+
+def _cleanup(db: Path) -> int:
+    """Run the Not tracked cleanup of past days again (it runs once by itself). Backs up first."""
+    from . import notrack
+    from .config import Settings
+    from .storage import Storage
+
+    if not db.exists():
+        print(f"No data yet: {db} does not exist.")
+        return 0
+    store = Storage(db)
+    try:
+        handed, deleted = notrack.run_cleanup(store.conn, db, Settings().ignore_cap_ms, force=True)
+    finally:
+        store.close()
+    print(f"Backup: {notrack.backup_path(db)}")
+    print(f"{handed} spans handed to the app before them, {deleted} removed.")
     return 0
 
 

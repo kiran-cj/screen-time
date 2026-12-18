@@ -777,3 +777,40 @@ def test_release_notes_page_and_easter_egg_hint(env):
     assert host.opened == [RELEASE["page"]]
     view.key("esc")
     assert view.page == "settings"
+
+
+def test_do_not_track_from_the_app_menu(env):
+    view, host, _ = env
+    exe = view.snap.apps[0].exe
+    click(view, ("app", exe), "right")
+    click(view, ("am-dnt",))
+    assert view.menu is None
+    assert exe in view.data.not_tracked().apps
+    assert host.not_tracked_changes == 1
+    click(view, ("app", exe), "right")
+    assert view.menu.ignored  # ticked now; choosing it again tracks the app again
+    click(view, ("am-dnt",))
+    assert exe not in view.data.not_tracked().apps
+
+
+def test_not_tracked_page_lists_and_removes(env):
+    from screentime import notrack
+
+    view, host, _ = env
+    click(view, ("settings",))
+    texts = paint(view)
+    assert "Not tracked" in texts
+    assert f"{len(notrack.GROUPS)} apps  ›" in texts
+    click(view, ("nt-open",))
+    assert view.page == "nottracked"
+    texts = paint(view)
+    assert "Windows Search" in texts and "Right-click an app and choose Do Not Track." in texts
+    assert ("nt-x", "search") not in [k for k, _ in view._hits]  # × only on hover
+    view.mouse_move(*center(view, ("nt-row", "search")))
+    paint(view)
+    click(view, ("nt-x", "search"))
+    assert "search" in view.data.not_tracked().off
+    assert host.not_tracked_changes == 1
+    assert "Windows Search" not in paint(view)
+    view.key("esc")
+    assert view.page == "settings"

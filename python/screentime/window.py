@@ -22,7 +22,14 @@ from datetime import date, datetime
 from pathlib import Path
 
 from . import gfx_win, icon_win, iconimage, imagein_win, launch, updates, winsize
-from .platform_win import FLUSH_MESSAGE, PAUSE_MESSAGE, UPDATE_MESSAGE, UPDATE_REQUESTS, last_input_utc
+from .platform_win import (
+    FLUSH_MESSAGE,
+    NOT_TRACKED_MESSAGE,
+    PAUSE_MESSAGE,
+    UPDATE_MESSAGE,
+    UPDATE_REQUESTS,
+    last_input_utc,
+)
 from .storage import Storage
 from .ui_logic import Theme, TrackerWatch
 from .uidata import UiData
@@ -245,6 +252,7 @@ class ScreenTimeWindow:
         self._today = date.today()
         self.flush_msg = user32.RegisterWindowMessageW(FLUSH_MESSAGE)
         self.pause_msg = user32.RegisterWindowMessageW(PAUSE_MESSAGE)
+        self.not_tracked_msg = user32.RegisterWindowMessageW(NOT_TRACKED_MESSAGE)
         self.update_msg = user32.RegisterWindowMessageW(UPDATE_MESSAGE)
         self._update_file = updates.state_path(self.db)
         self._update_mtime = self._mtime()
@@ -323,6 +331,11 @@ class ScreenTimeWindow:
 
     def icons_changed(self, exe: str) -> None:
         self.icons.forget(exe)
+
+    def not_tracked_changed(self) -> None:
+        tracker = self._tracker()
+        if tracker:
+            user32.PostMessageW(tracker, self.not_tracked_msg, 0, 0)
 
     def window_size(self) -> winsize.SizeInfo:
         return winsize.info(self.data, self._screen(), CW, CH)
