@@ -123,3 +123,32 @@ def format_report(report: DailyReport, bar_width: int = 20) -> str:
         lines.append("")
         lines.append("Apps without a category: " + ", ".join(report.uncategorised))
     return "\n".join(lines)
+
+
+def format_raw(conn: sqlite3.Connection, day: date) -> str:
+    """Every span and state change of a day in time order, in local time: the data the report
+    adds up, for checking it by hand (``screentime report --raw``)."""
+    from .debuglog import duration, stamp
+
+    start, end = local_day_bounds(day)
+    names = appnames.names(conn)
+    events: list[tuple[int, int, str]] = []
+    for s, e, exe, span_type, via in conn.execute(
+            "SELECT start_utc, end_utc, exe, span_type, via FROM spans "
+            "WHERE start_utc < ? AND end_utc > ?", (end, start)):
+        what = "background audio" if span_type == "background_audio" else f"via {via}"
+        label = names.get(exe, exe)
+        label = exe if label == exe else f"{label} ({exe})"
+        events.append((s, 1, f"{stamp(s)[11:]} - {stamp(e)[11:]}  {duration(e - s):>9}  {label}, {what}"))
+    for s, e, exe, _type, via in _open_span_rows(conn):
+        if s < end:
+            events.append((s, 1, f"{stamp(s)[11:]} - {stamp(e)[11:]}  {duration(e - s):>9}  {exe}, "
+                                 f"via {via} (still open, up to the last checkpoint)"))
+    for at, a, b, reason in conn.execute(
+            "SELECT at_utc, from_state, to_state, reason FROM state_log "
+            "WHERE at_utc >= ? AND at_utc < ?", (start, end)):
+        events.append((at, 0, f"{stamp(at)[11:]}  state {a} -> {b} ({reason})"))
+    events.sort()
+    lines = [f"Raw data for {day:%A %d %B %Y} (local time)", ""]
+    lines += [text for _, _, text in events] or ["Nothing recorded."]
+    return "\n".join(lines)

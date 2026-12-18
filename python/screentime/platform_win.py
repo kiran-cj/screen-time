@@ -28,7 +28,7 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import launch, updates
+from . import debuglog, launch, updates
 from .app import App, now_ms
 
 if TYPE_CHECKING:
@@ -77,6 +77,8 @@ FLUSH_MESSAGE = "ScreenTime.Flush"
 """Registered message the window sends so the tracker writes what it has buffered."""
 PAUSE_MESSAGE = "ScreenTime.TogglePause"
 """Registered message the window's Pause switch sends."""
+DEBUG_MESSAGE = "ScreenTime.Debug"
+"""Registered message ``screentime debug on|off`` sends. wParam: 1 on, 0 off."""
 UPDATE_MESSAGE = "ScreenTime.Update"
 """Registered message for updates. wParam: one of the UPDATE_* requests below."""
 UPDATE_CHANGED, UPDATE_CHECK, UPDATE_INSTALL, UPDATE_CANCEL, UPDATE_SETTINGS = 0, 1, 2, 3, 4
@@ -105,6 +107,25 @@ class WNDCLASSW(ctypes.Structure):
     ]
 
 
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+TH32CS_SNAPPROCESS = 0x2
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+
 class LASTINPUTINFO(ctypes.Structure):
     _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
 
@@ -128,6 +149,10 @@ def _declare() -> None:
         (user32.SetWinEventHook, [D, D, wintypes.HMODULE, WINEVENTPROC, D, D, D], H),
         (user32.UnhookWinEvent, [H], B),
         (user32.GetForegroundWindow, [], wintypes.HWND),
+        (user32.GetClassNameW, [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+        (kernel32.CreateToolhelp32Snapshot, [D, D], H),
+        (kernel32.Process32FirstW, [H, ctypes.POINTER(PROCESSENTRY32W)], B),
+        (kernel32.Process32NextW, [H, ctypes.POINTER(PROCESSENTRY32W)], B),
         (user32.GetWindowThreadProcessId, [wintypes.HWND, ctypes.POINTER(D)], D),
         (user32.EnumChildWindows, [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM], B),
         (user32.GetLastInputInfo, [ctypes.POINTER(LASTINPUTINFO)], B),
@@ -164,21 +189,69 @@ EXE_PATHS: dict[str, str] = {}
 """Full path of each exe seen, by lower-case file name, so the window can show its icon."""
 
 
-def process_exe(pid: int) -> str | None:
+def _image_path(pid: int) -> tuple[str | None, str | None]:
+    """(full exe path, None), or (None, why it failed) for the debug log."""
     handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
-        return None
+        return None, f"OpenProcess error {ctypes.get_last_error()}"
     try:
         size = wintypes.DWORD(1024)
         buf = ctypes.create_unicode_buffer(size.value)
         if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-            return None
-        exe = os.path.basename(buf.value).lower()
-        if exe not in EXE_PATHS:
-            EXE_PATHS[exe] = buf.value
-        return exe
+            return None, f"QueryFullProcessImageName error {ctypes.get_last_error()}"
+        return buf.value, None
     finally:
         kernel32.CloseHandle(handle)
+
+
+def process_exe(pid: int) -> str | None:
+    path, _ = _image_path(pid)
+    if not path:
+        return None
+    exe = os.path.basename(path).lower()
+    if exe not in EXE_PATHS:
+        EXE_PATHS[exe] = path
+    return exe
+
+
+def snapshot_exe(pid: int) -> str | None:
+    """A process's exe name from a process snapshot, which needs no handle to the process itself
+    (so it works where OpenProcess is refused). Slower: debug log only for now."""
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        return None
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            if entry.th32ProcessID == pid:
+                return entry.szExeFile.lower()
+            ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+        return None
+    finally:
+        kernel32.CloseHandle(snap)
+
+
+def window_class(hwnd: int | None) -> str:
+    if not hwnd:
+        return ""
+    buf = ctypes.create_unicode_buffer(256)
+    n = user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value[:n] if n else ""
+
+
+def describe_window(hwnd: int | None, exe: str | None) -> str:
+    """One debug-log description of a window: handle, process, class, and the exe we resolved,
+    with the reason and the snapshot's name when we could not. Never the window title."""
+    if not hwnd:
+        return "hwnd=none"
+    pid = window_pid(hwnd)
+    text = f"hwnd={hwnd:#x} pid={pid} class={window_class(hwnd)!r} exe={exe or 'NONE'}"
+    if exe is None:
+        _, why = _image_path(pid)
+        text += f" [{why or 'no exe'}; snapshot says {snapshot_exe(pid) or 'nothing'}]"
+    return text
 
 
 def window_pid(hwnd: int) -> int:
@@ -258,7 +331,7 @@ class WindowsHost:
 
     CLASS_NAME = "ScreenTimeTrackerWindow"
 
-    def __init__(self, app: App, open_window: bool = False) -> None:
+    def __init__(self, app: App, open_window: bool = False, debug: bool = False) -> None:
         self.app = app
         self._open_window = open_window
         self.updater: updates.Updater | None = None
@@ -274,6 +347,37 @@ class WindowsHost:
         self._hook = None
         self._handlers: dict[int, callable] = {}
         self._named: set[str] = set()
+        self._debug_on_start = debug
+
+    @property
+    def debug(self) -> debuglog.DebugLog | None:
+        return self.app.debug
+
+    def _log(self, kind: str, text: str) -> None:
+        if self.app.debug:
+            self.app.debug.write(now_ms(), kind, text)
+
+    def set_debug(self, on: bool) -> None:
+        """Start or stop writing the debug log (see debuglog.py)."""
+        if on and not self.app.debug:
+            self.app.debug = debuglog.DebugLog(debuglog.log_path(Path(self.app.storage.path)))
+            self._log("DEBUG", f"debug log on, tracker pid {os.getpid()}, state "
+                      f"{self.app.tracker.state.value}, tracking {self._tracked()}"
+                      + (" (paused)" if self.app.paused else ""))
+            self._log("DEBUG", "foreground now: " + describe_window(
+                user32.GetForegroundWindow(), foreground_exe()))
+        elif not on and self.app.debug:
+            self._log("DEBUG", "debug log off")
+            self.app.debug.close()
+            self.app.debug = None
+
+    def _tracked(self) -> str:
+        span = self.app.tracker.open_span
+        return f"{span.exe} via={span.via.value}" if span else "nothing"
+
+    def _on_debug_request(self, wparam, lparam) -> int:
+        self.set_debug(bool(wparam))
+        return 0
 
     # --------------------------------------------------------------- lifecycle
 
@@ -304,6 +408,7 @@ class WindowsHost:
 
         self.register_message(user32.RegisterWindowMessageW(FLUSH_MESSAGE), self._on_flush_request)
         self.register_message(user32.RegisterWindowMessageW(PAUSE_MESSAGE), self._on_pause_request)
+        self.register_message(user32.RegisterWindowMessageW(DEBUG_MESSAGE), self._on_debug_request)
         self._update_msg = user32.RegisterWindowMessageW(UPDATE_MESSAGE)
         self.register_message(self._update_msg, self._on_update_message)
         exe = Path(sys.executable) if launch.is_frozen() else None
@@ -313,7 +418,10 @@ class WindowsHost:
             notify=lambda: user32.PostMessageW(hwnd, self._update_msg, UPDATE_CHANGED, 0))
 
         self._locked = session_locked()
+        if self._debug_on_start or self.app.storage.get_meta(debuglog.META_KEY) == "1":
+            self.set_debug(True)
         exe = foreground_exe()
+        self._log("START", f"tracker starting, locked={self._locked}")
         self.app.start(now_ms(), exe, self._locked)
         self._note_path(exe)
         self._update_timer()
@@ -337,7 +445,9 @@ class WindowsHost:
         if self._stopped:
             return
         self._stopped = True
+        self._log("STOP", "tracker stopping")
         self.app.stop(now_ms())
+        self.set_debug(False)
         if self._hook:
             user32.UnhookWinEvent(self._hook)
         if self.tray:
@@ -438,8 +548,10 @@ class WindowsHost:
     def toggle_pause(self) -> None:
         now = now_ms()
         if self.app.paused:
+            self._log("PAUSE", "resumed")
             self.app.unpause(now, foreground_exe(), self._locked)
         else:
+            self._log("PAUSE", "paused")
             self.app.pause(now)
         self._update_timer()
 
@@ -449,11 +561,19 @@ class WindowsHost:
         try:
             if event == EVENT_SYSTEM_FOREGROUND and not self.app.paused:
                 exe = window_exe(hwnd)
+                if self.app.debug:
+                    before = self._tracked()
+                    self._log("FG", describe_window(hwnd, exe))
                 self.app.on_foreground(now_ms(), exe)
+                if self.app.debug:
+                    self._log("FG", f"  tracking {before} -> {self._tracked()}")
                 self._note_path(exe)
                 self._update_timer()
-        except Exception:
+            elif event == EVENT_SYSTEM_FOREGROUND:
+                self._log("FG", f"(paused) {describe_window(hwnd, window_exe(hwnd))}")
+        except Exception as exc:
             log.exception("foreground event failed")
+            self._log("ERROR", f"foreground event failed: {exc!r}")
 
     def _window_proc(self, hwnd, msg, wparam, lparam):
         try:
@@ -470,6 +590,8 @@ class WindowsHost:
         now = now_ms()
         paused = self.app.paused
         if msg == WM_TIMER and wparam == IDLE_TIMER_ID:
+            if self.app.debug:
+                self._log_check(now)
             if not paused:
                 self.app.on_timer(now, last_input_utc(now))
             else:
@@ -478,6 +600,8 @@ class WindowsHost:
             self._update_tick(now)
             return 0
         if msg == WM_WTSSESSION_CHANGE:
+            self._log("SESSION", {WTS_SESSION_LOCK: "locked", WTS_SESSION_UNLOCK: "unlocked"}.get(
+                wparam, f"session change {wparam}"))
             if wparam == WTS_SESSION_LOCK:
                 self._locked = True
                 if not paused:
@@ -489,6 +613,9 @@ class WindowsHost:
             self._update_timer()
             return 0
         if msg == WM_POWERBROADCAST:
+            if wparam in (PBT_APMSUSPEND, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND):
+                self._log("POWER", {PBT_APMSUSPEND: "suspend", PBT_APMRESUMEAUTOMATIC: "resume (auto)",
+                                    PBT_APMRESUMESUSPEND: "resume (user)"}[wparam])
             if wparam == PBT_APMSUSPEND and not paused:
                 self.app.on_suspend(now)
             elif wparam in (PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND) and not paused:
@@ -511,6 +638,19 @@ class WindowsHost:
         if handler is not None:
             return handler(wparam, lparam)
         return None
+
+    def _log_check(self, now: int) -> None:
+        """Each timer tick: input idle time, what is tracked, and what is really in front. A
+        MISMATCH means a foreground change was missed or could not be read."""
+        idle_s = (now - last_input_utc(now)) / 1000
+        hwnd = user32.GetForegroundWindow()
+        exe = window_exe(hwnd)
+        span = self.app.tracker.open_span
+        flag = ""
+        if span is not None and span.exe != exe:
+            flag = "  MISMATCH"
+        self._log("CHECK", f"state={self.app.tracker.state.value} idle={idle_s:.0f}s "
+                  f"tracking={self._tracked()} foreground: {describe_window(hwnd, exe)}{flag}")
 
     def _update_timer(self) -> None:
         """30 s idle checks while ACTIVE or IDLE; a 5 min heartbeat otherwise."""

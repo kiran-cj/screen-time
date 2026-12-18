@@ -47,6 +47,22 @@ Data is stored in `%LOCALAPPDATA%\ScreenTime\screentime.db`, with warnings logge
 `screentime.log`. Double-click the tray icon to open the Screen Time window. Right-click it for
 the window, today's report, pause, "Start with Windows" and quit (which closes the window too).
 
+### Finding tracking bugs
+
+```
+ScreenTime.exe debug on          # or: python -m screentime debug on
+ScreenTime.exe report --raw      # every span and state change today, one per line
+ScreenTime.exe debug off
+```
+
+`debug on` makes the tracker write every raw event to `screentime-debug.log` beside the
+database (it starts at once if the tracker is running, and stays on across restarts until
+`debug off`): each foreground change with the window's process id, class and the exe it resolved
+to (or why it could not, and what a process snapshot says instead), each state change and saved
+span, lock, sleep and pause, and every 30 s check with the input idle time and the window really
+in front. A check that disagrees with what is being tracked is marked `MISMATCH`. Window titles
+are never logged. The log moves to `screentime-debug.log.1` at 20 MB.
+
 ScreenTime.exe adds a "Screen Time" entry to the Start menu the first time it runs (and again if
 the exe moves), so Windows search finds it by that name; opening it while the tracker is already
 running just opens the window.

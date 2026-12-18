@@ -9,8 +9,9 @@ from __future__ import annotations
 import time
 
 from .config import Settings
+from .debuglog import DebugLog, duration
 from .storage import Storage
-from .tracker import State, Tracker
+from .tracker import Span, State, StateChange, Tracker
 
 
 def now_ms() -> int:
@@ -21,9 +22,23 @@ class App:
     def __init__(self, storage: Storage, settings: Settings | None = None) -> None:
         self.settings = settings or Settings()
         self.storage = storage
-        self.tracker = Tracker(storage.add_span, storage.add_state, self.settings)
+        self.tracker = Tracker(self._on_span, self._on_state, self.settings)
         self.paused = False
         self._last_flush = 0
+        self.debug: DebugLog | None = None
+        """Set by the platform layer while the debug log is on (see debuglog.py)."""
+
+    def _on_span(self, span: Span) -> None:
+        self.storage.add_span(span)
+        if self.debug:
+            self.debug.write(span.end_utc, "SPAN", f"saved {span.exe} {duration(span.duration_ms)} "
+                             f"via={span.via} (from {_hms(span.start_utc)} to {_hms(span.end_utc)})")
+
+    def _on_state(self, change: StateChange) -> None:
+        self.storage.add_state(change)
+        if self.debug:
+            self.debug.write(change.at_utc, "STATE", f"{change.from_state.value} -> "
+                             f"{change.to_state.value} ({change.reason.value})")
 
     # ----------------------------------------------------------------- events
 
@@ -85,3 +100,9 @@ class App:
     def needs_fast_timer(self) -> bool:
         """Idle checks only matter in ACTIVE and IDLE; otherwise a slow heartbeat is enough."""
         return not self.paused and self.tracker.state in (State.ACTIVE, State.IDLE)
+
+
+def _hms(ms: int) -> str:
+    from .debuglog import stamp
+
+    return stamp(ms)[11:]
