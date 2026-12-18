@@ -79,6 +79,7 @@ class FakeHost:
         """A 1080p monitor at 100%: Auto is 100% there."""
         self.sizes: dict[str, str] = {}
         self.icons_reset: list[str] = []
+        self.not_tracked_changes = 0
 
     def now_ms(self) -> int:
         return _ms(self.now)
@@ -136,6 +137,9 @@ class FakeHost:
 
     def icons_changed(self, exe: str) -> None:
         self.icons_reset.append(exe)
+
+    def not_tracked_changed(self) -> None:
+        self.not_tracked_changes += 1
 
     # Where the window keeps the size you chose (the real one uses the database).
     def get_setting(self, key: str, default: str | None = None) -> str | None:

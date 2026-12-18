@@ -6,11 +6,23 @@ exit (spec section 12). Like the tracker, it never calls Windows itself, so it i
 
 from __future__ import annotations
 
+import logging
 import time
 
+from . import notrack
 from .config import Settings
+from .notrack import Focus
 from .storage import Storage
 from .tracker import State, Tracker
+
+log = logging.getLogger(__name__)
+
+Foreground = str | Focus | None
+"""What took focus: an exe name, or the full :class:`Focus` from the platform layer."""
+
+
+def _focus(fg: Foreground) -> Focus:
+    return fg if isinstance(fg, Focus) else Focus(fg)
 
 
 def now_ms() -> int:
@@ -24,17 +36,38 @@ class App:
         self.tracker = Tracker(storage.add_span, storage.add_state, self.settings)
         self.paused = False
         self._last_flush = 0
+        self.not_tracked = notrack.load(storage.conn)
 
     # ----------------------------------------------------------------- events
 
-    def start(self, now: int, foreground_exe: str | None, locked: bool) -> None:
+    def start(self, now: int, foreground: Foreground, locked: bool) -> None:
         self.storage.recover(self.settings.min_span_ms)
+        self._clean_past_days()
         self.storage.set_meta("paused", "0")
-        self.tracker.start(now, foreground_exe, locked)
+        f = _focus(foreground)
+        self.tracker.start(now, f.exe, locked, ignored=self.not_tracked.ignores(f))
         self.flush(now)
 
-    def on_foreground(self, now: int, exe: str | None) -> None:
-        self.tracker.foreground_changed(now, exe)
+    def on_foreground(self, now: int, foreground: Foreground) -> None:
+        f = _focus(foreground)
+        if self.not_tracked.ignores(f):
+            self.tracker.ignored_focus(now)
+        else:
+            self.tracker.foreground_changed(now, f.exe)
+
+    def reload_not_tracked(self) -> None:
+        """The window changed the Not tracked list: use it from the next focus change on."""
+        self.not_tracked = notrack.load(self.storage.conn)
+
+    def _clean_past_days(self) -> None:
+        """Once, on the first start with the Not tracked list: hand old Search/Start/... spans to the
+        app before them (backup made first). A failure here must never stop tracking."""
+        if str(self.storage.path) == ":memory:":
+            return
+        try:
+            notrack.run_cleanup(self.storage.conn, self.storage.path, self.settings.ignore_cap_ms)
+        except Exception:
+            log.exception("cleaning past days for Not tracked failed")
 
     def on_lock(self, now: int) -> None:
         self.tracker.lock(now)
@@ -63,10 +96,11 @@ class App:
             self.flush(now)
             self.storage.set_meta("paused", "1")
 
-    def unpause(self, now: int, foreground_exe: str | None, locked: bool) -> None:
+    def unpause(self, now: int, foreground: Foreground, locked: bool) -> None:
         if self.paused:
             self.paused = False
-            self.tracker.start(now, foreground_exe, locked)
+            f = _focus(foreground)
+            self.tracker.start(now, f.exe, locked, ignored=self.not_tracked.ignores(f))
             self.flush(now)
             self.storage.set_meta("paused", "0")
 
