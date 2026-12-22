@@ -129,6 +129,8 @@ class Host(Protocol):
         """``bigger``, ``smaller`` or ``auto`` (see :mod:`screentime.winsize`)."""
     def icons_changed(self, exe: str) -> None:
         """A custom icon was set or removed: forget cached icons for ``exe``."""
+    def not_tracked_changed(self) -> None:
+        """The Not tracked list changed: tell the tracker to reload it."""
 
 
 @dataclass
@@ -143,6 +145,8 @@ class AppMenu:
     h: float = 0
     name_field: TextField = field(default_factory=lambda: TextField(max_len=MAX_NAME))
     focus: bool = False
+    ignored: bool = False
+    """The app is on the Not tracked list (Do Not Track shows a tick)."""
 
 
 @dataclass
@@ -509,6 +513,9 @@ class ScreenTimeView:
             return
         if self.page in ("whatsnew", "notes"):
             self._paint_whats_new(c)
+            return
+        if self.page == "nottracked":
+            self._paint_not_tracked(c)
             return
         self._paint_header(c)
         self._paint_chart(c)
@@ -1084,7 +1091,7 @@ class ScreenTimeView:
         menu.y = max(4, min(y + 2, CH - 4 - menu.h))
 
     def _app_menu_height(self) -> float:
-        return 4 + 20 + 7 + 18 * len(self.cats) + 7 + 18 + 4
+        return 4 + 20 + 7 + 18 * len(self.cats) + 7 + 18 + 7 + 18 + 4
 
     def _paint_app_menu(self, c: Canvas, m: AppMenu) -> None:
         t = self.theme
@@ -1140,6 +1147,19 @@ class ScreenTimeView:
             c.rect(x, y, w, 18, t.off, radius=5)
         c.frame(x + 6, y + 5, 8, 8, t.t3, radius=2)
         c.text(x + 20, y, w - 24, 18, "New category…", F_UI, t.t1)
+        y += 18
+        # Do Not Track (CJ, Dec 18): the app goes on the Not tracked list; a tick if it already is.
+        c.line(x + 2, y + 3.5, x + w - 2, y + 3.5, t.line, 1)
+        y += 7
+        key = ("am-dnt",)
+        self._hit(key, x, y, w, 18)
+        if self.hover == key:
+            c.rect(x, y, w, 18, t.off, radius=5)
+        c.frame(x + 6, y + 5, 8, 8, t.t3, radius=4)  # a small "not" sign
+        c.line(x + 7.5, y + 11.5, x + 12.5, y + 6.5, t.t3, 1.1)
+        c.text(x + 20, y, w - 40, 18, "Do Not Track", F_UI, t.t1)
+        if m.ignored:
+            c.polyline([(x + w - 15, y + 9), (x + w - 12, y + 12), (x + w - 7, y + 6)], t.t1, 1.3)
 
     # ------------------------------------------------------------ icon panel
 
@@ -1350,9 +1370,72 @@ class ScreenTimeView:
                 c.line(PAD, y + 30.5, RIGHT, y + 30.5, t.line, 1)
             y += 30
 
+        # Not tracked (CJ, Dec 18): opens the list of Windows pieces and apps that aren't tracked.
+        c.line(PAD, y + 0.5, RIGHT, y + 0.5, t.line, 1)
+        key = ("nt-open",)
+        self._hit(key, PAD - 4, y + 4, CW - 2 * PAD + 8, 22)
+        if self.hover == key:
+            c.frame(PAD - 4, y + 4, CW - 2 * PAD + 8, 22, t.hover, radius=6)
+        c.text(PAD, y, 200, 30, "Not tracked", F_UI, t.t1)
+        n = self.data.not_tracked().count
+        c.text(RIGHT - 150, y, 150, 30, f"{n} app{'' if n == 1 else 's'}  ›", F_UI, t.t2, "r")
+        y += 30
+
         self._paint_updates(c, y + 16)
         c.line(PAD, CH - 30.5, RIGHT, CH - 30.5, t.line, 1)
         self._paint_settings_footer(c)
+
+    def _paint_not_tracked(self, c: Canvas) -> None:
+        """The Not tracked list (mockup v3, CJ Dec 18): the user's apps, then the built-in Windows
+        pieces. A × shows on the row under the mouse and takes it off the list."""
+        t = self.theme
+        w = c.measure("‹ Back", F_UI) + 14
+        self._button(c, ("back-settings",), PAD - 4, 7, w, 20)
+        c.text(PAD - 4, 7, w, 20, "‹ Back", F_UI, t.acc, "c")
+        c.text(0, 7, CW, 20, "Not tracked", F_UI, t.t1, "c")
+        y = 36.0
+        for line in wrap(c, "Time in these goes to the app you were in before, up to 1 min.", F_SMALL,
+                         CW - 2 * PAD):
+            c.text(PAD, y, CW - 2 * PAD, 14, line, F_SMALL, t.t3)
+            y += 14
+        y += 10
+        nt = self.data.not_tracked()
+        names = self.data.app_names()
+        apps = sorted(((names.get(e, e), e) for e in nt.apps), key=lambda a: a[0].lower())
+        groups = [(g.name, g.key) for g in nt.groups()]
+        rows = max(1, len(apps)) + len(groups)
+        room = CH - 12 - y - 2 * (14 + 12)
+        rh = max(18.0, min(26.0, room / max(1, rows)))
+
+        def section(title: str, items: list[tuple[str, str]], icons: bool, empty: str) -> None:
+            nonlocal y
+            c.text(PAD, y, 200, 12, title, F_HEAD, t.t3)
+            y += 14
+            if not items:
+                c.text(PAD, y, CW - 2 * PAD, rh, empty, F_UI, t.t3)
+                y += rh
+            for i, (name, key) in enumerate(items):
+                if i:
+                    c.line(PAD + 24, y + 0.5, RIGHT, y + 0.5, t.line, 1)
+                row = ("nt-row", key)
+                self._hit(row, PAD - 4, y, CW - 2 * PAD + 8, rh)
+                if not (icons and c.icon(key, PAD, y + (rh - 16) / 2, 16)):
+                    for dx in (0, 6):
+                        for dy in (0, 6):
+                            c.rect(PAD + 3 + dx, y + (rh - 11) / 2 + dy, 5, 5, t.t3, radius=1)
+                c.text(PAD + 24, y, RIGHT - PAD - 48, rh, name, F_UI, t.t1)
+                xkey = ("nt-x", key)
+                if self.hover in (row, xkey):
+                    cx, cy = RIGHT - 6, y + rh / 2
+                    self._hit(xkey, cx - 10, cy - 10, 20, 20)
+                    c.circle(cx, cy, 8, t.hover if self.hover == xkey else t.off)
+                    c.line(cx - 3, cy - 3, cx + 3, cy + 3, t.t1, 1.3)
+                    c.line(cx - 3, cy + 3, cx + 3, cy - 3, t.t1, 1.3)
+                y += rh
+            y += 12
+
+        section("ADDED BY YOU", apps, True, "Right-click an app and choose Do Not Track.")
+        section("WINDOWS", groups, False, "")
 
     def _egg_offset(self) -> float:
         """0..1: how far the Check now easter egg has pushed the Settings footer up."""
@@ -1656,6 +1739,14 @@ class ScreenTimeView:
         elif kind == "back-settings":
             self.page = "settings"
             self._set_hover(None, None)
+        elif kind == "nt-open":
+            self.page = "nottracked"
+            self._set_hover(None, None)
+        elif kind == "nt-x":
+            self.data.track_again(key[1])
+            self.host.not_tracked_changed()
+            self.reload()
+            self._set_hover(None, None)
         elif kind == "upd-check":
             self._check_now()
         elif kind in ("upd-install", "upd-cancel"):
@@ -1793,7 +1884,7 @@ class ScreenTimeView:
                 self.close_menu()
             elif self.page == "settings":
                 self.page = "main"
-            elif self.page in ("whatsnew", "notes"):
+            elif self.page in ("whatsnew", "notes", "nottracked"):
                 self.page = "settings"
             elif self.all_apps:
                 self.close_all_apps()
@@ -1863,7 +1954,8 @@ class ScreenTimeView:
     def open_app_menu(self, exe: str, x: float, y: float) -> None:
         app = next((a for a in self.snap.apps if a.exe == exe), None)
         current = None if app is None or app.uncategorised else app.category
-        m = AppMenu(exe, current, name=app.name if app else exe)
+        m = AppMenu(exe, current, name=app.name if app else exe,
+                    ignored=exe in self.data.not_tracked().apps)
         m.h = self._app_menu_height()
         self._place(m, x, y)
         self.menu = m
@@ -2034,6 +2126,14 @@ class ScreenTimeView:
                 self.open_cat_menu(None, m.x - 2, m.y - 2, exe=m.exe)
             elif kind == "am-icon":
                 self.open_icon_panel(m.exe, m.x, m.y)
+            elif kind == "am-dnt":
+                if m.ignored:
+                    self.data.track_again(m.exe)
+                else:
+                    self.data.dont_track(m.exe)
+                self.host.not_tracked_changed()
+                self.close_menu()
+                self.reload()
             return
         if isinstance(m, IconPanel):
             if kind == "ip-cancel":

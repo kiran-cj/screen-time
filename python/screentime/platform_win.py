@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 
 from . import launch, updates
 from .app import App, now_ms
+from .notrack import Focus
 
 if TYPE_CHECKING:
     from .tray import TrayIcon
@@ -76,6 +77,8 @@ ERROR_ALREADY_EXISTS = 183
 FLUSH_MESSAGE = "ScreenTime.Flush"
 """Registered message the window sends so the tracker writes what it has buffered."""
 PAUSE_MESSAGE = "ScreenTime.TogglePause"
+NOT_TRACKED_MESSAGE = "ScreenTime.NotTracked"
+"""The window changed the Not tracked list; the tracker reloads it."""
 """Registered message the window's Pause switch sends."""
 UPDATE_MESSAGE = "ScreenTime.Update"
 """Registered message for updates. wParam: one of the UPDATE_* requests below."""
@@ -130,6 +133,9 @@ def _declare() -> None:
         (user32.GetForegroundWindow, [], wintypes.HWND),
         (user32.GetWindowThreadProcessId, [wintypes.HWND, ctypes.POINTER(D)], D),
         (user32.EnumChildWindows, [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM], B),
+        (user32.GetClassNameW, [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+        (user32.IsWindowVisible, [wintypes.HWND], B),
+        (user32.GetWindowLongW, [wintypes.HWND, ctypes.c_int], wintypes.LONG),
         (user32.GetLastInputInfo, [ctypes.POINTER(LASTINPUTINFO)], B),
         (user32.SetTimer, [wintypes.HWND, ctypes.c_size_t, U, wintypes.LPVOID], ctypes.c_size_t),
         (user32.KillTimer, [wintypes.HWND, ctypes.c_size_t], B),
@@ -214,6 +220,27 @@ def window_exe(hwnd: int | None) -> str | None:
 
 def foreground_exe() -> str | None:
     return window_exe(user32.GetForegroundWindow())
+
+
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+
+
+def window_focus(hwnd: int | None) -> Focus:
+    """The exe plus what kind of window it is (class name, visible, tool window), for the Not tracked
+    list. The class is a fixed internal name like Shell_TrayWnd, never the window's title."""
+    exe = window_exe(hwnd)
+    if not hwnd:
+        return Focus(exe)
+    buf = ctypes.create_unicode_buffer(256)
+    n = user32.GetClassNameW(hwnd, buf, 256)
+    ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
+    return Focus(exe, buf.value[:n] if n > 0 else "", bool(user32.IsWindowVisible(hwnd)),
+                 bool(ex & WS_EX_TOOLWINDOW))
+
+
+def foreground_focus() -> Focus:
+    return window_focus(user32.GetForegroundWindow())
 
 
 def last_input_utc(now: int) -> int:
@@ -312,10 +339,12 @@ class WindowsHost:
             updates.state_path(self.app.storage.path), exe,
             notify=lambda: user32.PostMessageW(hwnd, self._update_msg, UPDATE_CHANGED, 0))
 
+        self.register_message(user32.RegisterWindowMessageW(NOT_TRACKED_MESSAGE), self._on_not_tracked)
+
         self._locked = session_locked()
-        exe = foreground_exe()
-        self.app.start(now_ms(), exe, self._locked)
-        self._note_path(exe)
+        focus = foreground_focus()
+        self.app.start(now_ms(), focus, self._locked)
+        self._note_path(focus.exe)
         self._update_timer()
         if self._open_window and self.tray:
             self.tray.open_window()
@@ -351,6 +380,10 @@ class WindowsHost:
 
     def _on_flush_request(self, wparam, lparam) -> int:
         self.app.flush(now_ms())
+        return 0
+
+    def _on_not_tracked(self, wparam, lparam) -> int:
+        self.app.reload_not_tracked()
         return 0
 
     def _on_pause_request(self, wparam, lparam) -> int:
@@ -438,7 +471,7 @@ class WindowsHost:
     def toggle_pause(self) -> None:
         now = now_ms()
         if self.app.paused:
-            self.app.unpause(now, foreground_exe(), self._locked)
+            self.app.unpause(now, foreground_focus(), self._locked)
         else:
             self.app.pause(now)
         self._update_timer()
@@ -448,9 +481,9 @@ class WindowsHost:
     def _on_win_event(self, hook, event, hwnd, id_object, id_child, thread, time_ms) -> None:
         try:
             if event == EVENT_SYSTEM_FOREGROUND and not self.app.paused:
-                exe = window_exe(hwnd)
-                self.app.on_foreground(now_ms(), exe)
-                self._note_path(exe)
+                focus = window_focus(hwnd)
+                self.app.on_foreground(now_ms(), focus)
+                self._note_path(focus.exe)
                 self._update_timer()
         except Exception:
             log.exception("foreground event failed")
