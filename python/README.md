@@ -47,22 +47,6 @@ Data is stored in `%LOCALAPPDATA%\ScreenTime\screentime.db`, with warnings logge
 `screentime.log`. Double-click the tray icon to open the Screen Time window. Right-click it for
 the window, today's report, pause, "Start with Windows" and quit (which closes the window too).
 
-### Finding tracking bugs
-
-```
-ScreenTime.exe debug on          # or: python -m screentime debug on
-ScreenTime.exe report --raw      # every span and state change today, one per line
-ScreenTime.exe debug off
-```
-
-`debug on` makes the tracker write every raw event to `screentime-debug.log` beside the
-database (it starts at once if the tracker is running, and stays on across restarts until
-`debug off`): each foreground change with the window's process id, class and the exe it resolved
-to (or why it could not, and what a process snapshot says instead), each state change and saved
-span, lock, sleep and pause, and every 30 s check with the input idle time and the window really
-in front. A check that disagrees with what is being tracked is marked `MISMATCH`. Window titles
-are never logged. The log moves to `screentime-debug.log.1` at 20 MB.
-
 ScreenTime.exe adds a "Screen Time" entry to the Start menu the first time it runs (and again if
 the exe moves), so Windows search finds it by that name; opening it while the tracker is already
 running just opens the window.
@@ -110,6 +94,29 @@ Manager's Startup apps). Windows runs that entry from `C:\Windows\System32`, so 
 points at the package folder directly rather than relying on the working directory. Each time
 the tracker starts it rewrites an outdated entry, and if it crashes at sign-in the error goes
 to `screentime.log`.
+
+## Developer settings and the debug log
+
+Settings has a hidden Developer settings page for finding tracking bugs (an app tracked as the
+wrong one, or not at all). Open Settings and type `devmode` (the first characters typed there,
+capitals or not); a "Developer settings" row decodes in under Update automatically and stays until
+the window closes. A wrong character ends the check until Settings is opened again, and nothing on
+screen shows it. The password is `DEV_PASSWORD` in `view.py`.
+
+"Write debug log" makes the tracker write `screentime-debug.log` beside the database, starting at
+once and again after restarts until it is switched off. One line per event, local time:
+
+- `FG`: each app switch with exe, process id, window class and visible/toolwindow/menu flags; when
+  Windows won't name the exe, why, and the name a process snapshot gives. Then what is tracked
+  before and after.
+- `CHECK`: every 30 s check: idle seconds, what is tracked, the window really in front, and
+  `MISMATCH` when they differ (a missed or unreadable switch).
+- `STATE`, `SPAN` (each saved block of time), `CARRY` (a Not tracked piece took focus),
+  `SESSION` (lock, unlock, sign-out), `POWER` (sleep, wake), `PAUSE`, `START`/`STOP`, `UPDATE`, `ERROR`.
+
+Never logged: window titles, keys typed, document names. At 20 MB the log moves to
+`screentime-debug.log.1` (replacing the older one) and a new one starts. The page's Open log and
+Clear work once a log exists; Show in folder always works.
 
 ## Building ScreenTime.exe
 

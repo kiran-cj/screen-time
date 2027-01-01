@@ -19,6 +19,8 @@ from . import __version__
 from . import iconimage as ii
 from . import updates as upd
 from .appnames import MAX_NAME
+from .debuglog import META_KEY as DEBUG_META
+from .debuglog import SINCE_KEY as DEBUG_SINCE_META
 from .gfx import Canvas, Font
 from .ui_logic import (
     THEMES,
@@ -92,6 +94,14 @@ EGG_PRESSES, EGG_WINDOW_MS = 3, 5_000
 """Pressing Check now this many times within this long plays the Check now easter egg."""
 EGG_IN_MS, EGG_HOLD_MS = HINT_IN_MS, 3_500
 EGG_TEXT = "Kalikkatheda Polayadi Mone"
+DEV_PASSWORD = "devmode"
+"""Typed as the first characters after Settings opens, it shows Developer settings (CJ, Dec 23).
+Capitals count the same; only typed characters count. Change it here only."""
+DEV_LABEL = "Developer settings"
+DEV_DECODE_MS = 700
+"""The Developer settings row "decodes" in: random characters settle into the words (CJ, Jan 1)."""
+DECODE_GLYPHS = "#%&*@$?!<>/=+0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+DEBUG_LOG_NAME = "screentime-debug.log"
 SETTINGS_FOOT_H = 30
 INSTALLED_FOR_MS = 24 * 3600_000
 """How long Settings says "Installed 12m ago" after an update, before "Checked …" again."""
@@ -131,6 +141,14 @@ class Host(Protocol):
         """A custom icon was set or removed: forget cached icons for ``exe``."""
     def not_tracked_changed(self) -> None:
         """The Not tracked list changed: tell the tracker to reload it."""
+    def debug_log(self, what: str) -> None:
+        """Developer settings: ``on``, ``off`` or ``clear`` the tracker's debug log."""
+    def debug_log_size(self) -> int | None:
+        """Size of the debug log in bytes, or None while there is no log file."""
+    def open_debug_log(self) -> None:
+        """Open the debug log in the default text editor."""
+    def show_debug_folder(self) -> None:
+        """Open the folder with the debug logs in File Explorer, the current log selected."""
 
 
 @dataclass
@@ -244,6 +262,11 @@ def ago(now_ms: int, then_ms: int) -> str:
 
 def megabytes(n: int) -> str:
     return f"{n / 1_000_000:.1f} MB"
+
+
+def log_size(n: int) -> str:
+    """The debug log's size: "0 KB", "340 KB", "1.2 MB"."""
+    return megabytes(n) if n >= 1_000_000 else f"{round(n / 1000)} KB"
 
 
 def long_date(iso: str) -> str:
@@ -387,6 +410,11 @@ class ScreenTimeView:
         """The Check now easter egg plays once per window opening."""
         self._hints_shown: set[str] = set()
         """Easter-egg hints the user revealed on the notes pages."""
+        self.dev_unlocked = False
+        """The password was typed: Developer settings shows until the window closes."""
+        self._pw_typed = 0
+        self._pw_dead = False
+        self._dev_t0: float | None = None
 
     # ================================================================= data
 
@@ -462,7 +490,8 @@ class ScreenTimeView:
         return (self._bar_anim.running(now) or self._cat_anim.running(now) or self._seg_anim.running(now)
                 or self._hint_t0 is not None or self._disco_t0 is not None or self._egg_t0 is not None
                 or (isinstance(self.menu, IconPanel) and self.menu.grow_t0 is not None)
-                or self._panel_anim.running(now) or self._list_anim.running(now))
+                or self._panel_anim.running(now) or self._list_anim.running(now)
+                or self._dev_t0 is not None)
 
     def tick(self) -> bool:
         """Advance time-based effects; returns whether another frame is needed."""
@@ -475,6 +504,8 @@ class ScreenTimeView:
             self._start_cat_anim()
         if self._egg_t0 is not None and now - self._egg_t0 > 2 * EGG_IN_MS + EGG_HOLD_MS:
             self._egg_t0 = None
+        if self._dev_t0 is not None and now - self._dev_t0 > DEV_DECODE_MS:
+            self._dev_t0 = None
         hint_el = now - self._hint_t0 if self._hint_t0 is not None else -1
         holding = (HINT_IN_MS + 20 < hint_el < HINT_IN_MS + HINT_HOLD_MS
                    and not (self._bar_anim.running(now) or self._cat_anim.running(now)
@@ -510,6 +541,9 @@ class ScreenTimeView:
             self.reload()
         if self.page == "settings":
             self._paint_settings(c)
+            return
+        if self.page == "dev":
+            self._paint_dev(c)
             return
         if self.page in ("whatsnew", "notes"):
             self._paint_whats_new(c)
@@ -1480,13 +1514,9 @@ class ScreenTimeView:
         row = update_row(self.update, self.host.tracker_running(), self.host.can_install(),
                          self.host.now_ms(), self._pending_status())
         c.text(PAD, y, 200, 30, row.title, F_UI, t.t1)
-        right = RIGHT + 4
+        right = RIGHT + 2
         for i, (label, action) in enumerate(row.buttons):
-            bw = c.measure(label, F_UI) + 16
-            x = right - bw
-            self._button(c, (action,), x, y + 6, bw, 18)
-            c.text(x, y, bw, 30, label, F_UI, t.acc if i == 0 else t.t2, "c")
-            right = x - 2
+            right = self._text_button(c, (action,), label, right, y + 6, t.acc if i == 0 else t.t2) - 2
         if row.progress is not None:
             done, total = row.progress
             frac = min(1.0, done / total) if total else 0.0
@@ -1502,6 +1532,108 @@ class ScreenTimeView:
         running = self.host.tracker_running()
         c.text(PAD, y, 220, 30, "Update automatically", F_UI, t.t1 if running else t.t3)
         self._switch(c, ("auto-update",), y + 6, self.data.get_setting("auto_update") == "1", running)
+        if self.dev_unlocked:
+            y += 30
+            c.line(PAD, y + 0.5, RIGHT, y + 0.5, t.line, 1)
+            label, show_btn = self._dev_label()
+            c.text(PAD, y, 220, 30, label, F_UI, t.t1)
+            if show_btn:
+                self._text_button(c, ("dev-open",), "Open ›", RIGHT + 2, y, t.acc)
+
+    def _text_button(self, c: Canvas, key: tuple, label: str, right: float, y: float, color) -> float:
+        """A text button whose box ends at ``right`` (the switches' hover edge), in a row starting at
+        ``y``; a two-line row passes ``y + 6`` so the button sits mid-row. Returns its left edge."""
+        bw = c.measure(label, F_UI) + 16
+        x = right - bw
+        self._button(c, key, x, y + 6, bw, 18)
+        c.text(x, y, bw, 30, label, F_UI, color, "c")
+        return x
+
+    def _dev_label(self) -> tuple[str, bool]:
+        """The Developer settings row's text while it decodes in, and whether Open › shows yet."""
+        if self._dev_t0 is None:
+            return DEV_LABEL, True
+        u = max(0.0, (self.clock() - self._dev_t0) / DEV_DECODE_MS)
+        rnd = random.Random(int(u * 20))  # new glyphs about every 35 ms
+        out = []
+        for i, ch in enumerate(DEV_LABEL):
+            settled = ch == " " or u >= 0.15 + 0.7 * i / len(DEV_LABEL)
+            out.append(ch if settled else rnd.choice(DECODE_GLYPHS))
+        return "".join(out), u >= 0.9
+
+    # ------------------------------------------------------- developer settings
+
+    def _open_settings(self) -> None:
+        """Every opening of Settings starts a fresh password check."""
+        self.page = "settings"
+        self._pw_typed = 0
+        self._pw_dead = False
+
+    def _password_char(self, ch: str) -> None:
+        """The first characters typed on Settings: all of DEV_PASSWORD, in order, shows Developer
+        settings. The first wrong one ends the check until Settings opens again. Shows nothing."""
+        if self.dev_unlocked or self._pw_dead:
+            return
+        if ch.lower() != DEV_PASSWORD[self._pw_typed]:
+            self._pw_dead = True
+            return
+        self._pw_typed += 1
+        if self._pw_typed == len(DEV_PASSWORD):
+            self.dev_unlocked = True
+            self._dev_t0 = self.clock()
+            self.host.invalidate()
+
+    def _debug_on(self) -> bool:
+        return self.data.get_setting(DEBUG_META) == "1"
+
+    def _paint_dev(self, c: Canvas) -> None:
+        """Developer settings (mockup v4, CJ Jan 1): the debug log switch, then Open log · Clear on
+        the left (grey until a log exists) and Show in folder on the right (always works)."""
+        t = self.theme
+        w = c.measure("‹ Back", F_UI) + 14
+        self._button(c, ("back-settings",), PAD - 4, 7, w, 20)
+        c.text(PAD - 4, 7, w, 20, "‹ Back", F_UI, t.acc, "c")
+        c.text(0, 7, CW, 20, DEV_LABEL, F_UI, t.t1, "c")
+        c.text(PAD, 40, 200, 12, "DEBUG LOG", F_HEAD, t.t3)
+        y = 54
+        on = self._debug_on()
+        size = self.host.debug_log_size()
+        c.text(PAD, y, 220, 30, "Write debug log", F_UI, t.t1)
+        self._switch(c, ("dbg-switch",), y + 12, on, True)
+        if on:
+            sub = f"On since {self._since()} · {log_size(size or 0)} · {DEBUG_LOG_NAME}"
+        else:
+            sub = "Off · saves every tracking event to a file"
+        c.text(PAD, y + 22, CW - 2 * PAD, 14, sub, F_SMALL, t.t3)
+        y += 44
+        x = PAD
+        links = [("Open log", "dbg-open", size is not None), ("Clear", "dbg-clear", bool(size))]
+        for i, (label, kind, active) in enumerate(links):
+            if i:
+                c.text(x, y, 30, 18, "  ·  ", F_UI, t.t3)
+                x += c.measure("  ·  ", F_UI)
+            lw = c.measure(label, F_UI)
+            if active:
+                self._button(c, (kind,), x - 5, y, lw + 10, 18)
+            c.text(x, y, lw + 2, 18, label, F_UI, (t.acc if i == 0 else t.t2) if active else t.t3)
+            x += lw
+        lw = c.measure("Show in folder", F_UI)
+        self._button(c, ("dbg-folder",), RIGHT - lw - 5, y, lw + 10, 18)
+        c.text(RIGHT - lw, y, lw + 2, 18, "Show in folder", F_UI, t.acc)
+
+    def _since(self) -> str:
+        raw = self.data.get_setting(DEBUG_SINCE_META)
+        if not raw:
+            return "now"
+        when = datetime.fromtimestamp(int(raw) / 1000)
+        return f"{when:%H:%M}" if when.date() == self.today else f"{when.day} {when:%b}"
+
+    def _toggle_debug(self) -> None:
+        on = not self._debug_on()
+        self.data.set_setting(DEBUG_META, "1" if on else "0")
+        if on:
+            self.data.set_setting(DEBUG_SINCE_META, str(self.host.now_ms()))
+        self.host.debug_log("on" if on else "off")
 
     def _paint_whats_new(self, c: Canvas) -> None:
         """What's new (the version to install, notes of every skipped version combined) or
@@ -1731,13 +1863,13 @@ class ScreenTimeView:
         elif kind == "all-close":
             self.close_all_apps()
         elif kind == "settings":
-            self.page = "settings"
+            self._open_settings()
             self._set_hover(None, None)
         elif kind == "back":
             self.page = "main"
             self._set_hover(None, None)
         elif kind == "back-settings":
-            self.page = "settings"
+            self._open_settings()
             self._set_hover(None, None)
         elif kind == "nt-open":
             self.page = "nottracked"
@@ -1755,7 +1887,7 @@ class ScreenTimeView:
                 self._upd_pending = (upd.DOWNLOADING, self.clock())
             self.host.update_request(what)
             if self.page == "whatsnew":
-                self.page = "settings"
+                self._open_settings()
             self._set_hover(None, None)
         elif kind == "upd-notes":
             self.page = "whatsnew"
@@ -1765,6 +1897,17 @@ class ScreenTimeView:
             self._set_hover(None, None)
         elif kind == "raw-data":
             self.host.open_data_folder()
+        elif kind == "dev-open":
+            self.page = "dev"
+            self._set_hover(None, None)
+        elif kind == "dbg-switch":
+            self._toggle_debug()
+        elif kind == "dbg-open":
+            self.host.open_debug_log()
+        elif kind == "dbg-clear":
+            self.host.debug_log("clear")
+        elif kind == "dbg-folder":
+            self.host.show_debug_folder()
         elif kind == "egg-hint":
             self._hints_shown.add(key[1])
         elif kind == "upd-page":
@@ -1884,8 +2027,8 @@ class ScreenTimeView:
                 self.close_menu()
             elif self.page == "settings":
                 self.page = "main"
-            elif self.page in ("whatsnew", "notes", "nottracked"):
-                self.page = "settings"
+            elif self.page in ("whatsnew", "notes", "nottracked", "dev"):
+                self._open_settings()
             elif self.all_apps:
                 self.close_all_apps()
             elif self.filter:
@@ -1898,6 +2041,9 @@ class ScreenTimeView:
 
     def char(self, ch: str) -> None:
         m = self.menu
+        if m is None and self.page == "settings" and ch.isprintable():
+            self._password_char(ch)
+            return
         if isinstance(m, AppMenu) and ch.isprintable():
             m.focus = True
             m.name_field.insert(ch)

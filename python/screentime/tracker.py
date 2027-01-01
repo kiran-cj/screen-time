@@ -165,6 +165,11 @@ class Tracker:
             self._close(now)
             self._open(now, Via.INPUT)
 
+    @property
+    def carrying(self) -> bool:
+        """A not-tracked piece has focus and the app before it keeps the time."""
+        return self._ignored_since is not None
+
     def ignored_focus(self, now: int) -> None:
         """A not-tracked piece took focus. Nothing changes now: the open span carries on, and the
         cap is checked by :meth:`idle_check` and the next real focus change."""

@@ -814,3 +814,77 @@ def test_not_tracked_page_lists_and_removes(env):
     assert "Windows Search" not in paint(view)
     view.key("esc")
     assert view.page == "settings"
+
+
+# ------------------------------------------------------------------ developer settings
+
+def _type(view, text):
+    for ch in text:
+        view.char(ch)
+
+
+def test_password_shows_developer_settings_and_decodes_in(env):
+    view, host, clock = env
+    click(view, ("settings",))
+    assert "Developer settings" not in paint(view)
+    _type(view, "DevMode")  # capitals count the same
+    assert view.dev_unlocked
+    texts = paint(view)
+    assert "Developer settings" not in texts and "Open ›" not in texts  # still decoding
+    clock[0] += 800
+    view.tick()
+    texts = paint(view)
+    assert "Developer settings" in texts and "Open ›" in texts
+    click(view, ("back",))
+    click(view, ("settings",))
+    assert "Developer settings" in paint(view)  # stays until the window closes
+
+
+def test_wrong_key_ends_the_check_until_settings_opens_again(env):
+    view, _, _ = env
+    click(view, ("settings",))
+    _type(view, "devx")
+    _type(view, "devmode")  # too late: the 4th key was wrong
+    assert not view.dev_unlocked
+    view.key("esc")
+    click(view, ("settings",))
+    _type(view, "devmode")
+    assert view.dev_unlocked
+
+
+def test_keys_elsewhere_do_not_count(env):
+    view, _, _ = env
+    _type(view, "devmode")  # main page
+    assert not view.dev_unlocked
+
+
+def test_developer_settings_switch_and_links(env, tmp_path):
+    view, host, clock = env
+    click(view, ("settings",))
+    _type(view, "devmode")
+    clock[0] += 800
+    view.tick()
+    click(view, ("dev-open",))
+    assert view.page == "dev"
+    texts = paint(view)
+    assert "Off · saves every tracking event to a file" in texts
+    keys = [k for k, _ in view._hits]
+    assert ("dbg-folder",) in keys  # Show in folder always works
+    assert ("dbg-open",) not in keys and ("dbg-clear",) not in keys  # no log yet
+    click(view, ("dbg-folder",))
+    assert host.opened[-1] == "debug-folder"
+
+    click(view, ("dbg-switch",))
+    assert host.debug_requests == ["on"]
+    assert view.data.get_setting("debug_log") == "1"
+    host.debug_size = 1_234_567
+    texts = paint(view)
+    assert any(t.startswith("On since ") and "1.2 MB · screentime-debug.log" in t for t in texts)
+    click(view, ("dbg-open",))
+    assert host.opened[-1] == "debug-log"
+    click(view, ("dbg-clear",))
+    assert host.debug_requests == ["on", "clear"]
+    click(view, ("dbg-switch",))
+    assert host.debug_requests[-1] == "off" and view.data.get_setting("debug_log") == "0"
+    view.key("esc")
+    assert view.page == "settings"

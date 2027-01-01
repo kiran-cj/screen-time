@@ -25,8 +25,10 @@ def test_debug_queries():
     me = pw.snapshot_exe(os.getpid())
     assert me and me.endswith(".exe")
     hwnd = pw.user32.GetForegroundWindow()
-    text = pw.describe_window(hwnd, None)  # forces the "why not" branch
-    assert text.startswith("hwnd=")
+    from screentime.notrack import Focus
+
+    text = pw.describe(hwnd, Focus(None))  # forces the "why not" branch
+    assert text == "no window" or "exe=NONE" in text
 
 
 def test_cli_report_without_data(tmp_path, capsys):

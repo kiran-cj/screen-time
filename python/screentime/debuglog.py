@@ -1,9 +1,10 @@
 """Debug log: every raw event the tracker sees, one line each, for working out why an app was
 tracked wrongly (for example a game whose time went to File Explorer).
 
-Off by default. ``screentime debug on`` turns it on (saved in the database, so it survives a
-restart) and ``screentime debug off`` turns it off; a running tracker picks the change up at once.
-The log is ``screentime-debug.log`` beside the database, local times, and never window titles.
+Off by default. The "Write debug log" switch in the window's hidden Developer settings turns it on
+or off: the window saves the choice in the database (so it survives a restart) and tells a running
+tracker, which starts or stops writing at once. The log is ``screentime-debug.log`` beside the
+database, in local time. Never logged: window titles, keys typed, document names.
 
 Platform-free, so it is tested on any OS.
 """
@@ -15,6 +16,8 @@ from datetime import datetime
 from pathlib import Path
 
 META_KEY = "debug_log"
+SINCE_KEY = "debug_log_since"
+"""UTC ms when the log was last switched on, for "On since 19:20"."""
 MAX_BYTES = 20 * 1024 * 1024
 """When the log passes this it moves to ``screentime-debug.log.1`` (replacing an older one)."""
 
@@ -55,6 +58,14 @@ class DebugLog:
     def _rotate(self) -> None:
         self.close()
         os.replace(self.path, self.path.with_name(self.path.name + ".1"))
+
+    def clear(self) -> None:
+        """Empty the log (Developer settings' Clear). It starts again with the next line."""
+        self.close()
+        try:
+            open(self.path, "w").close()  # noqa: SIM115
+        except OSError:
+            pass
 
     def close(self) -> None:
         if self._file is not None:

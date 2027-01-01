@@ -141,6 +141,21 @@ class FakeHost:
     def not_tracked_changed(self) -> None:
         self.not_tracked_changes += 1
 
+    debug_size: int | None = None
+    debug_requests: list[str] = []
+
+    def debug_log(self, what: str) -> None:
+        self.debug_requests = [*self.debug_requests, what]
+
+    def debug_log_size(self) -> int | None:
+        return self.debug_size
+
+    def open_debug_log(self) -> None:
+        self.opened.append("debug-log")
+
+    def show_debug_folder(self) -> None:
+        self.opened.append("debug-folder")
+
     # Where the window keeps the size you chose (the real one uses the database).
     def get_setting(self, key: str, default: str | None = None) -> str | None:
         return self.sizes.get(key, default)

@@ -21,8 +21,12 @@ from ctypes import wintypes
 from datetime import date, datetime
 from pathlib import Path
 
-from . import gfx_win, icon_win, iconimage, imagein_win, launch, updates, winsize
+from . import debuglog, gfx_win, icon_win, iconimage, imagein_win, launch, updates, winsize
 from .platform_win import (
+    DEBUG_CLEAR,
+    DEBUG_MESSAGE,
+    DEBUG_OFF,
+    DEBUG_ON,
     FLUSH_MESSAGE,
     NOT_TRACKED_MESSAGE,
     PAUSE_MESSAGE,
@@ -253,6 +257,7 @@ class ScreenTimeWindow:
         self.flush_msg = user32.RegisterWindowMessageW(FLUSH_MESSAGE)
         self.pause_msg = user32.RegisterWindowMessageW(PAUSE_MESSAGE)
         self.not_tracked_msg = user32.RegisterWindowMessageW(NOT_TRACKED_MESSAGE)
+        self.debug_msg = user32.RegisterWindowMessageW(DEBUG_MESSAGE)
         self.update_msg = user32.RegisterWindowMessageW(UPDATE_MESSAGE)
         self._update_file = updates.state_path(self.db)
         self._update_mtime = self._mtime()
@@ -336,6 +341,39 @@ class ScreenTimeWindow:
         tracker = self._tracker()
         if tracker:
             user32.PostMessageW(tracker, self.not_tracked_msg, 0, 0)
+
+    # Developer settings: the tracker writes the debug log; the window only asks.
+    def _debug_path(self) -> Path:
+        return debuglog.log_path(Path(self.db))
+
+    def debug_log(self, what: str) -> None:
+        tracker = self._tracker()
+        code = {"on": DEBUG_ON, "off": DEBUG_OFF, "clear": DEBUG_CLEAR}[what]
+        if tracker:
+            user32.PostMessageW(tracker, self.debug_msg, code, 0)
+        elif what == "clear":
+            debuglog.DebugLog(self._debug_path()).clear()
+        user32.SetTimer(self.hwnd, RELOAD_TIMER, RELOAD_DELAY_MS, None)  # repaint the size line
+
+    def debug_log_size(self) -> int | None:
+        try:
+            return self._debug_path().stat().st_size
+        except OSError:
+            return None
+
+    def open_debug_log(self) -> None:
+        path = self._debug_path()
+        if path.exists():
+            os.startfile(path)  # noqa: S606 - the default editor for .log files (Notepad)
+
+    def show_debug_folder(self) -> None:
+        import subprocess
+
+        path = self._debug_path()
+        if path.exists():
+            subprocess.Popen(["explorer.exe", f"/select,{path}"])  # noqa: S603,S607
+        elif path.parent.is_dir():
+            os.startfile(path.parent)  # noqa: S606
 
     def window_size(self) -> winsize.SizeInfo:
         return winsize.info(self.data, self._screen(), CW, CH)
