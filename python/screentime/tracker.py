@@ -10,6 +10,9 @@ Design notes:
   so storage can checkpoint it for crash recovery.
 * Midnight splitting happens when a span is emitted, so no timer is needed at midnight.
 * A foreground change counts as user activity: it resets the idle clock just like input does.
+* Not-tracked Windows pieces (Search, Start, flyouts...) arrive through :meth:`Tracker.ignored_focus`.
+  They never get a span and never count as activity: the app used before keeps its span, for at most
+  ``ignore_cap_ms``, and a new span starts once an app that is tracked takes focus again.
 """
 
 from __future__ import annotations
@@ -126,12 +129,18 @@ class Tracker:
         self._last_activity = 0
         self._last_watch_confirmed = 0
         self._state_since = 0
+        self._ignored_since: int | None = None
+        """When focus moved to a not-tracked piece, while it is still there; None otherwise."""
 
     # ------------------------------------------------------------------ events
 
-    def start(self, now: int, foreground_exe: str | None, locked: bool) -> None:
-        """The tracker starts. Crash recovery must already have run (spec section 5)."""
-        self.foreground_exe = _normalise(foreground_exe)
+    def start(self, now: int, foreground_exe: str | None, locked: bool, ignored: bool = False) -> None:
+        """The tracker starts. Crash recovery must already have run (spec section 5).
+
+        ``ignored`` means the focused window is a not-tracked piece: there is no app before it, so no
+        span opens until a tracked app takes focus."""
+        self.foreground_exe = None if ignored else _normalise(foreground_exe)
+        self._ignored_since = now if ignored else None
         self._last_activity = now
         if locked:
             self._transition(now, State.LOCKED, Reason.STARTUP)
@@ -143,6 +152,8 @@ class Tracker:
         exe = _normalise(exe)
         if exe == LOCK_SCREEN_EXE:
             return  # The lock event drives the LOCKED state, not the lock screen app.
+        self._apply_cap(now)
+        self._ignored_since = None
         self.foreground_exe = exe
         if self.state in (State.LOCKED, State.SUSPENDED, State.STOPPED):
             return
@@ -153,6 +164,12 @@ class Tracker:
         elif self.open_span is None or self.open_span.exe != exe or self.open_span.via is Via.MEDIA:
             self._close(now)
             self._open(now, Via.INPUT)
+
+    def ignored_focus(self, now: int) -> None:
+        """A not-tracked piece took focus. Nothing changes now: the open span carries on, and the
+        cap is checked by :meth:`idle_check` and the next real focus change."""
+        if self._ignored_since is None:
+            self._ignored_since = now
 
     def idle_check(self, now: int, last_input: int, watching: bool = False) -> None:
         """The periodic idle check (spec sections 4 and 7).
@@ -168,12 +185,17 @@ class Tracker:
         if self.state is State.IDLE:
             if idle_for < threshold:
                 resumed_at = max(self._last_activity, self._state_since)
+                self._restart_carry(resumed_at)
                 self._transition(resumed_at, State.ACTIVE, Reason.INPUT_RESUMED)
                 self._open(resumed_at, Via.INPUT)
             return
         if self.state is not State.ACTIVE:
             return
 
+        if idle_for < threshold:
+            self._apply_cap(now)  # going idle instead ends the span earlier, at the last input
+        if self._ignored_since is not None:
+            watching = False  # the media check is about the focused app, which isn't tracked
         span = self.open_span
         if idle_for < threshold:
             if span is not None and span.via is Via.MEDIA:
@@ -212,6 +234,7 @@ class Tracker:
     def unlock(self, now: int) -> None:
         if self.state is State.LOCKED:
             self._last_activity = now
+            self._restart_carry(now)
             self._transition(now, State.ACTIVE, Reason.UNLOCK)
             self._open(now, Via.INPUT)
 
@@ -224,6 +247,7 @@ class Tracker:
         if self.state is not State.SUSPENDED:
             return
         self._last_activity = now
+        self._restart_carry(now)
         if locked:
             self._transition(now, State.LOCKED, Reason.RESUME)
         else:
@@ -237,7 +261,27 @@ class Tracker:
 
     # ----------------------------------------------------------------- helpers
 
+    def _apply_cap(self, now: int) -> None:
+        """End the carried span once a not-tracked piece has had focus for ``ignore_cap_ms``."""
+        if self._ignored_since is None or self.open_span is None:
+            return
+        cap_at = self._ignored_since + self.settings.ignore_cap_ms
+        if now >= cap_at:
+            self._close(max(cap_at, self.open_span.start_utc))
+
+    def _restart_carry(self, at: int) -> None:
+        """Activity resumes (input, unlock, wake) while a not-tracked piece has focus: the app before
+        it gets a fresh carry, measured from now."""
+        if self._ignored_since is not None:
+            self._ignored_since = at
+
+    def _carry_used_up(self, at: int) -> bool:
+        return (self._ignored_since is not None
+                and at >= self._ignored_since + self.settings.ignore_cap_ms)
+
     def _open(self, at: int, via: Via) -> None:
+        if self._carry_used_up(at):
+            return
         if self.foreground_exe:
             self.open_span = OpenSpan(at, self.foreground_exe, via)
 
@@ -245,6 +289,8 @@ class Tracker:
         span, self.open_span = self.open_span, None
         if span is None:
             return
+        if self._ignored_since is not None:  # never past the carry cap
+            at = min(at, max(span.start_utc, self._ignored_since + self.settings.ignore_cap_ms))
         if at - span.start_utc < self.settings.min_span_ms:
             return
         whole = Span(span.start_utc, at, span.exe, SCREEN, span.via.value)

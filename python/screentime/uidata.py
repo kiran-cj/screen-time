@@ -20,7 +20,7 @@ from bisect import bisect_right
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 
-from . import appnames
+from . import appnames, notrack
 
 MIN_MS = 60_000
 HOUR_MS = 60 * MIN_MS
@@ -280,6 +280,22 @@ class UiData:
             "ON CONFLICT(exe) DO UPDATE SET category = excluded.category",
             (exe, exe, category),
         )
+
+    # ----------------------------------------------------------- not tracked
+
+    def not_tracked(self) -> notrack.NotTracked:
+        return notrack.load(self.conn)
+
+    def dont_track(self, exe: str) -> None:
+        """Do Not Track from the app menu: the app joins the Not tracked list from now on."""
+        notrack.add_app(self.conn, exe)
+
+    def track_again(self, key: str) -> None:
+        """The × on a Not tracked row: a built-in group key or an app's exe."""
+        notrack.remove(self.conn, key)
+
+    def app_names(self) -> dict[str, str]:
+        return appnames.names(self.conn)
 
     def rename_app(self, exe: str, name: str) -> str:
         """Show ``exe`` as ``name`` everywhere; an empty name goes back to the automatic one.

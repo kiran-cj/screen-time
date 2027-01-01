@@ -66,3 +66,41 @@ def test_restart_after_crash_recovers(tmp_path):
     rows = second.storage.conn.execute("SELECT exe, start_utc, end_utc FROM spans").fetchall()
     assert rows == [("code.exe", s(0), s(300))]
     second.stop(s(1010))
+
+
+def test_not_tracked_pieces_go_to_the_app_before(app):
+    from screentime.notrack import Focus
+
+    app.start(s(0), "discord.exe", locked=False)
+    app.on_foreground(s(10), Focus("searchhost.exe", "Windows.UI.Core.CoreWindow"))
+    app.on_foreground(s(18), Focus("explorer.exe", "CabinetWClass"))  # File Explorer is tracked
+    app.stop(s(30))
+    from screentime.storage import Storage
+    rows = Storage(app.storage.path).conn.execute(
+        "SELECT exe, start_utc, end_utc FROM spans ORDER BY start_utc").fetchall()
+    assert rows == [("discord.exe", s(0), s(18)), ("explorer.exe", s(18), s(30))]
+
+
+def test_list_changes_apply_after_reload(app):
+    from screentime import notrack
+
+    app.start(s(0), "code.exe", locked=False)
+    notrack.add_app(app.storage.conn, "discord.exe")
+    app.reload_not_tracked()
+    app.on_foreground(s(10), "discord.exe")
+    assert app.tracker.open_span.exe == "code.exe"
+
+
+def test_first_start_cleans_past_days_once(tmp_path):
+    from screentime import notrack
+
+    db = tmp_path / "old.db"
+    old = Storage(db)
+    old.conn.execute("INSERT INTO spans (start_utc, end_utc, exe, span_type, via) "
+                     "VALUES (?, ?, 'searchhost.exe', 'screen', 'input')", (s(0), s(5)))
+    old.close()
+    a = App(Storage(db), Settings())
+    a.start(s(100), "code.exe", locked=False)
+    assert count(a, "spans") == 0
+    assert notrack.backup_path(db).exists()
+    a.stop(s(110))

@@ -25,6 +25,10 @@ class Settings:
     watch_cap_ms: int = 3 * HOUR
     """Longest stretch with no input that can still count as watching."""
 
+    ignore_cap_ms: int = 1 * MINUTE
+    """Longest stretch in a not-tracked Windows piece (Search, Start...) still counted for the app
+    used before it."""
+
     min_span_ms: int = 1 * SECOND
     """Spans shorter than this are dropped (Alt+Tab flicker)."""
 

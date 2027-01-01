@@ -82,8 +82,20 @@ CREATE TABLE IF NOT EXISTS app_icons (
     rounded  INTEGER NOT NULL DEFAULT 0
 );
 
+-- Not tracked (CJ, Dec 18 2026): Windows pieces and apps whose focus time goes to the app used
+-- before them (for up to a minute) instead of being tracked. kind 'group' is a built-in group of
+-- Windows pieces (Search, Start...), listed in python/screentime/notrack.py; a group is on unless its
+-- row says ignored = 0. kind 'exe' is an app the user chose "Do Not Track" for; it is removed again by
+-- deleting its row.
+CREATE TABLE IF NOT EXISTS not_tracked (
+    key      TEXT PRIMARY KEY CHECK (key = lower(key) AND length(key) > 0),
+    kind     TEXT NOT NULL CHECK (kind IN ('group', 'exe')),
+    ignored  INTEGER NOT NULL DEFAULT 1 CHECK (ignored IN (0, 1))
+);
+
 -- Key/value store. Known keys:
---   schema_version   integer, currently 4
+--   schema_version   integer, currently 5
+--   not_tracked_cleanup  '1' once past days were cleaned of not-tracked pieces (backup made first)
 --   implementation   'python' or 'cpp'
 --   last_seen        ms UTC, refreshed periodically for crash recovery
 --   open_span        JSON of the span currently open, so it survives a crash
@@ -95,4 +107,4 @@ CREATE TABLE IF NOT EXISTS meta (
     value  TEXT NOT NULL
 );
 
-INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '4');
+INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '5');
