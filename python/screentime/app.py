@@ -11,9 +11,10 @@ import time
 
 from . import notrack
 from .config import Settings
+from .debuglog import DebugLog, duration, stamp
 from .notrack import Focus
 from .storage import Storage
-from .tracker import State, Tracker
+from .tracker import Span, State, StateChange, Tracker
 
 log = logging.getLogger(__name__)
 
@@ -33,10 +34,34 @@ class App:
     def __init__(self, storage: Storage, settings: Settings | None = None) -> None:
         self.settings = settings or Settings()
         self.storage = storage
-        self.tracker = Tracker(storage.add_span, storage.add_state, self.settings)
+        self.tracker = Tracker(self._on_span, self._on_state, self.settings)
         self.paused = False
         self._last_flush = 0
         self.not_tracked = notrack.load(storage.conn)
+        self.debug: DebugLog | None = None
+        """Set by the platform layer while the debug log is on (Developer settings)."""
+
+    def _log(self, at: int, kind: str, text: str) -> None:
+        if self.debug:
+            self.debug.write(at, kind, text)
+
+    def _on_span(self, span: Span) -> None:
+        self.storage.add_span(span)
+        if self.debug:
+            carry = " (Not tracked piece in front)" if self.tracker.carrying else ""
+            when = f"{stamp(span.start_utc)[11:19]} to {stamp(span.end_utc)[11:19]}"
+            self._log(span.end_utc, "SPAN", f"saved {span.exe} {duration(span.duration_ms)} "
+                      f"via={span.via} ({when}){carry}")
+
+    def _on_state(self, change: StateChange) -> None:
+        self.storage.add_state(change)
+        self._log(change.at_utc, "STATE", f"{change.from_state.value} -> {change.to_state.value} "
+                  f"({change.reason.value})")
+
+    def tracking(self) -> str:
+        """What is being tracked right now, for the debug log."""
+        span = self.tracker.open_span
+        return f"{span.exe} via={span.via.value}" if span else "nothing"
 
     # ----------------------------------------------------------------- events
 
@@ -50,10 +75,14 @@ class App:
 
     def on_foreground(self, now: int, foreground: Foreground) -> None:
         f = _focus(foreground)
+        before = self.tracking() if self.debug else ""
         if self.not_tracked.ignores(f):
             self.tracker.ignored_focus(now)
+            self._log(now, "CARRY", f"{f.exe or 'NONE'} is Not tracked: time stays with {before} "
+                      f"(up to {self.settings.ignore_cap_ms // 1000}s)")
         else:
             self.tracker.foreground_changed(now, f.exe)
+            self._log(now, "FG", f"  tracking {before} -> {self.tracking()}")
 
     def reload_not_tracked(self) -> None:
         """The window changed the Not tracked list: use it from the next focus change on."""
@@ -66,8 +95,9 @@ class App:
             return
         try:
             notrack.run_cleanup(self.storage.conn, self.storage.path, self.settings.ignore_cap_ms)
-        except Exception:
+        except Exception as exc:
             log.exception("cleaning past days for Not tracked failed")
+            self._log(now_ms(), "ERROR", f"cleaning past days for Not tracked failed: {exc!r}")
 
     def on_lock(self, now: int) -> None:
         self.tracker.lock(now)

@@ -17,6 +17,20 @@ def test_modules_import_and_basic_queries():
     platform_win.foreground_exe()  # may be None on a headless runner
 
 
+def test_debug_queries():
+    import os
+
+    from screentime import platform_win as pw
+
+    me = pw.snapshot_exe(os.getpid())
+    assert me and me.endswith(".exe")
+    hwnd = pw.user32.GetForegroundWindow()
+    from screentime.notrack import Focus
+
+    text = pw.describe(hwnd, Focus(None))  # forces the "why not" branch
+    assert text == "no window" or "exe=NONE" in text
+
+
 def test_cli_report_without_data(tmp_path, capsys):
     from screentime.__main__ import main
 
